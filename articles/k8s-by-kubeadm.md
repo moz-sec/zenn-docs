@@ -66,6 +66,7 @@ $ sudo sysctl --system # 設定の反映
 $ sudo apt update
 $ sudo apt install containerd
 
+$ sudo mkdir -p /etc/containerd
 $ sudo bash -c "containerd config default > /etc/containerd/config.toml"
 $ sudo vim /etc/containerd/config.toml
   disabled_plugins = [] # criが含まれていない
@@ -101,12 +102,12 @@ $ sudo apt-mark hold kubelet kubeadm kubectl
 kubeadm initコマンドを実行するだけで完了します。
 
 ```bash
-$ sudo kubeadm config images pull # 確認
+$ sudo kubeadm config images pull # バージョン確認
 $ sudo kubeadm init
 Your Kubernetes control-plane has initialized successfully!
 ```
 
-kubeadm initの出力結果と同じように、kubeconfigファイルを作成します。
+kubeadm initの出力結果にある通りに、kubeconfigファイルを作成することで、ユーザ権限でクラスタにアクセスできるようになります。
 
 ```bash
 $ mkdir -p $HOME/.kube
@@ -119,7 +120,7 @@ $ sudo chown $(id -u):$(id -g) $HOME/.kube/config
 次に、ワーカーノードを追加します。
 
 ```bash
-$ sudo kubeadm join --token <token> <control-plane-host>:<control-plane-port> --discovery-token-ca-cert-hash sha256:<hash>
+$ sudo kubeadm join --token [token] [control-plane-host]:[control-plane-port] --discovery-token-ca-cert-hash sha256:[hash]
 ```
 
 ここまでで、CoreDNSを除くコンポーネントを起動することができました。
@@ -127,20 +128,22 @@ CNIをベースとするネットワークプラグインをインストール�
 
 ### ネットワークプラグインのインストール
 
-ネットワークプラグインは[いくつかあります](https://github.com/containernetworking/cni?tab=readme-ov-file#3rd-party-plugins)が、今回は[Cilium](https://github.com/cilium/cilium)を使います。
-まず、マスターノード上でCilium CLIをインストールします。
+ネットワークプラグインは[いくつかあります](https://github.com/containernetworking/cni?tab=readme-ov-file#3rd-party-plugins)が、今回は[Cilium](https://github.com/cilium/cilium)を使います。これは、マスターノードのみでインストールすれば、全てのノードに適用されます。
+
+Helmを使ってCiliumをインストールすることもできますが、今回はCilium CLIを使ってインストールします。
+まず、Cilium CLIのインストールをします。
 
 ```bash
 $ CILIUM_CLI_VERSION=$(curl -s https://raw.githubusercontent.com/cilium/cilium-cli/main/stable.txt)
 CLI_ARCH=amd64
 $ if [ "$(uname -m)" = "aarch64" ]; then CLI_ARCH=arm64; fi
-curl -L --fail --remote-name-all https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-${CLI_ARCH}.tar.gz{,.sha256sum}
-$ sha256sum --check cilium-linux-${CLI_ARCH}.tar.gz.sha256sum
+curl -L --fail --remote-name-all https://github.com/cilium/cilium-cli/releases/download/$[CILIUM_CLI_VERSION}/cilium-linux-${CLI_ARCH}.tar.gz[,.sha256sum}
+$ sha256sum --check cilium-linux-$[CLI_ARCH}.tar.gz.sha256sum
 $ sudo tar xzvfC cilium-linux-${CLI_ARCH}.tar.gz /usr/local/bin
 $ rm cilium-linux-${CLI_ARCH}.tar.gz{,.sha256sum}
 ```
 
-その後、Cilium CLIでCilium Podをインストールします。
+その後、Cilium CLIでCiliumのDaemonSetを作成します。
 
 ```bash
 $ cilium install --version 1.16.4
@@ -228,16 +231,16 @@ https://sreake.com/blog/cilium-node-ipam-lb-load-balancing/
 
 ## ユーザアカウントの作成
 
-今のままだと、kubeconfigファイルを使って、クラスタにアクセスできるのはマスターノードだけです。
-マスターノードの`$HOME/.kube/config`をコピーすれば、管理用PCからもアクセスできますが、監査ログには全てマスターノードのアクセスとして記録されてしまいます。
+今の設定では、kubeconfigファイルを使って、クラスタにアクセスできる(厳密には、kube-api-serverにアクセスできる)のはマスターノードだけです。
+マスターノードの`/etc/kubernetes/admin.conf`をコピーすれば、管理用PCからもアクセスできますが、監査ログには全てマスターノードのアクセスとして記録されてしまいます。
 そのため、ユーザアカウントを作成して、管理用PCからは、それを使ってアクセスするようにします。
 
 まず、秘密鍵を生成して、証明書署名要求を作成します。その後、証明書署名要求をBase64でエンコードします。
 
 ```bash
-$ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 > user-name.pem # 秘密鍵の生成
-$ openssl req -new -key user-name.pem -out kobayashi-s.csr -subj "/CN=user-name" # 証明書署名要求の生成
-$ cat user-name.csr | base64 | tr -d '\n' # 証明書署名要求のBase64エンコード
+$ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 > [user-name].pem # 秘密鍵の生成
+$ openssl req -new -key [user-name].pem -out [user-name].csr -subj "/CN=[user-name]" # 証明書署名要求の生成
+$ cat [user-name].csr | base64 | tr -d '\n' # 証明書署名要求のBase64エンコード
 ```
 
 CSRのマニフェストを作成して、ユーザアカウントの作成をリクエストします。
@@ -267,25 +270,31 @@ $ kubectl certificate approve user-request-[user-name] # 承認
 $ kubectl get certificatesigningrequests.certificates.k8s.io # Approvedを確認
 ```
 
-証明書を取得して、kubeconfigファイルを作成します。これは、管理PCで実行します。
+マスターノードで、承認されたCSRから証明書を取得します。
 
 ```bash
-$ kubectl get csr user-request-kobayashi-s -o jsonpath='{.status.certificate}' | base64 -d > [user-name].crt
+$ kubectl get csr user-request-kobayashi-s -o jsonpath='[.status.certificate}' | base64 -d > [user-name].crt
+$ scp [user-name].pem [user-name].crt [user-name]@[管理PCのIPアドレス]:~/
+```
+
+証明書を管理PCに送り、kubeconfigファイルを作成します。
+
+```bash
 $ kubectl config set-cluster lab-cluster --insecure-skip-tls-verify=true --server=https://10.70.70.27:6443
-$ kubectl config set-credentials kobayashi-s --client-certificate=kobayashi-s.crt --client-key=kobayashi-s.pem --embed-certs=true
-$ kubectl config set-context lab-cluster --cluster=lab-cluster --user=kobayashi-s
+$ kubectl config set-credentials [user-name] --client-certificate=[user-name].crt --client-key=[user-name].pem --embed-certs=true
+$ kubectl config set-context lab-cluster --cluster=lab-cluster --user=[user-name]
 $ kubectl config use-context lab-cluster
 ```
 
 ここまでで、ユーザアカウントの作成が完了しました。
-しかし、まだクラスタにアクセスする権限がありません。
+しかし、まだ作成したユーザアカウントでは、APIから情報を取得する権限がありません。
 ClusterRoleBindingを作成して、ユーザアカウントに権限を付与します。
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: link-[user-name]-to-[role-name]
+  name: user:[user-name]
 subjects:
 - kind: User
   name: [user-name]
@@ -302,7 +311,7 @@ roleRef:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: link-[user-name]-to-cluster-admin
+  name: user:[user-name]
 subjects:
 - kind: User
   name: [user-name]
