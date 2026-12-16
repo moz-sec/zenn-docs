@@ -6,26 +6,11 @@ topics: [vllm, jsonschema, llm, adk, xgrammar]
 published: false
 ---
 
-<!--
-TODO（公開前に確認・追記するもの）
-- 「ADK で実行したときの症状」の節の実行結果
-- 起動直後の「こんにちは！」の応答例
-- スキーマを追記したときの 30 トークンの JSON
-- 閉じ引用符の直後の logprobs の表
-- Mac で 1,024 トークンを生成するのにかかった秒数
-- 必須項目を増やしたスキーマでの計測（任意）
-- 空白だけのトークン 97 種を、この環境で数え直した値か
-- 空白の内訳（改行 501 個と 2 スペース 500 個）をトークン ID で確かめる
-- LiteLLM の版
-- ADK で seed を指定した方法が、記事のコードと同じか
-- gemini-3.5-flash というモデル名が実在するか
--->
-
 # ADK で `output_schema` を指定するとレスポンスが返らない
 
-Google の [Agent Development Kit（ADK）](https://adk.dev/) を使うと、自分のエージェントを構築することができます。
-LLM には、**構造化出力（Structured Output）** という機能があり、出力する JSON の形をスキーマで決めておき、モデルにその形を強制させることができます。
-2024 年 8 月に [OpenAI が Structured Outputs を導入](https://openai.com/ja-JP/index/introducing-structured-outputs-in-the-api/)し、その後ほかの LLM の API や vLLM などの推論サーバーも対応しました。
+Google の [Agent Development Kit（ADK）](https://adk.dev/) でAIエージェントを開発していたときのことです。
+Gemini を使っていたときは問題なく JSON が返ってきたのに、vLLM でホストしたモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこないことがありました。
+プロンプトにも、出力に指定したスキーマにも同じものを指定しています。
 
 ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと使うことができます。
 [ADK のサンプルコード](https://github.com/google/adk-python#quick-start)をもとに、`Greeting` の型を指定して、構造化出力した例が以下になります。
@@ -49,11 +34,30 @@ root_agent = Agent(
 `model` に Gemini を指定していたあいだは、このエージェントは問題なく JSON を返していました。
 しかし、同じプロンプトと`output_schema`のまま vLLM でホストしたモデルに変えると、同じ入力を送ってもレスポンスが返ってこないことがありました。
 
-そこで、この原因について調査しました。
+# Structured Outputs
+
+冒頭の `output_schema` は、エージェントがどんな形で回答を返すかを指定するための引数です。このようなあらかじめ指定した形式に沿って回答を生成する機能を **構造化出力（Structured Outputs）** と呼びます。2024 年 8 月に [OpenAI が Structured Outputs を導入](https://openai.com/ja-JP/index/introducing-structured-outputs-in-the-api/)し、その後ほかの LLM の API や vLLM などの推論サーバーも対応しました。
+
+JSON Schema は、JSON の構造や値が満たすべき条件を記述するための仕様です。オブジェクトにどんな項目があり、それぞれにどんな値を入れられるかを `properties` で定義し、省略できない項目の名前を `required` に並べます。
+
+ここで区別したいのが、**キーを省略できるかどうか** と、 **値に `null` を指定できるかどうか** です。`required` に含まれるキーは、値に `null` が許されていても必ず出力する必要があります。
+
+LLM は、入力とそこまでに生成した文章をもとに、次のトークンの候補ごとにスコアを計算します。そのスコアをもとにトークンを 1 つ選び、生成した文章の末尾に加える処理を繰り返します。このとき、次のトークンを選ぶ前に、指定した形式に違反する候補を除外する方法を **制約付きデコーディング** と呼びます。具体的には、選べない候補のスコア（logits）を負の無限大（`-inf`）にして、選ばれる確率を 0 にします。この処理をマスクと呼びます。
+
+vLLM では、制約付きデコーディングのバックエンドとして [XGrammar](https://xgrammar.mlc.ai/docs/latest/using_xgrammar/engine_integration.html)、[Guidance](https://github.com/guidance-ai/guidance)、[Outlines](https://github.com/dottxt-ai/outlines) を利用できます。
+[既定値は `auto`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/structured_outputs.py) になっており、今回のように JSON Schema を指定すると、vLLM はまず XGrammar で処理できるかを確認します。対応できない場合は、スキーマの内容やトークナイザーに応じて [Guidance や Outlines での処理を試みます](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/sampling_params.py#L1389-L1439)。
+
+![LLMのトークン生成のしくみ](/images/vllm-structured-output-never-end/1_llm_token_generation_works.png)
+
+ここでは XGrammar を使う場合に、リクエストの `messages` と `response_format` がそれぞれどのように使われるかを見ていきます。
+`messages` はチャットテンプレートで整形され、モデルの入力になります。一方、XGrammar は `response_format` に指定した JSON Schema を文法に変換し、そこまでに生成されたトークンの列に続けられる候補を判定します。vLLM が次のトークンを 1 つ選ぶと、XGrammar はそのトークンを受け取って文法の状態を更新します。
+ここでのポイントは、**スキーマを使って候補を絞っても、スキーマの内容がモデルの読む指示文に含まれるとは限らない**ことです。
+
+![vLLMの構造化出力フローチャート](/images/vllm-structured-output-never-end/2_vllm_structured_output_flowchart.png)
 
 # vLLM でモデルを起動する
 
-GPU を割り当てた Cloud Run や、NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えます。今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
+まずは、vLLM でモデルを起動します。GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
 
 今回は、モデルに Gemma 4 E4B を 8 bit に量子化した MLX 版 を使うため、事前にダウンロードしておきます。
 
@@ -69,244 +73,30 @@ VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
   --host 127.0.0.1 \
   --port 18297 \
   --language-model-only \
-  --max-model-len 2048 \
+  --max-model-len 2048
 ```
 
 起動したら、モデルの一覧を確認します。
 
 ```bash
-curl -fsS http://127.0.0.1:18297/v1/models
+curl -fsS http://127.0.0.1:18297/v1/models | jq .
 ```
 
-先ほどの起動例では `data[].id` に `gemma-4-e4b` が表示されます。
+先ほどの起動例では `data[].id` に `gemma-4-e4b` が出力されます。
 
-そこで、この名前を `model` に指定して、まずは「こんにちは！」と送ってみます。
+# curl で空白の繰り返しを再現する
 
-```bash
-curl -fsS http://127.0.0.1:18297/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "gemma-4-e4b",
-    "messages": [{"role": "user", "content": "こんにちは！"}],
-    "max_tokens": 128
-  }' | jq -r '.choices[0].message.content'
-```
+ここからは vLLM の OpenAI 互換 API に curl で直接リクエストを送って、応答に時間がかかったときに何が生成されていたのかを調べます。
 
-<!-- TODO: 実際の出力に置き換える -->
-
-```text
-（ここに応答例）
-```
-
-# ADK から vLLM のモデルを使う
-
-最初の ADK の例では `model` に Gemini を指定していましたが、vLLM でセルフホストしたモデルを使うときは LiteLLM を利用します。
-モデル名の `openai/` プレフィックスは LiteLLM に OpenAI 互換のプロバイダーを使うように指示するものです。リクエストを送る先の URL は `api_base` で決まります。
-今回はローカルで認証なしのサーバーを起動したので、API キーにはダミー値を入れています。
-
-```python
-from google.adk import Agent
-from google.adk.models.lite_llm import LiteLlm
-from pydantic import BaseModel
-
-class Greeting(BaseModel):
-    message: str
-    note: str | None = None
-
-root_agent = Agent(
-    name="greeting_agent",
-    model=LiteLlm(
-        model="openai/gemma-4-e4b",
-        api_base="http://127.0.0.1:18297/v1",
-        api_key="local-probe",
-        temperature=1,
-        seed=115,
-    ),
-    instruction="Greet the user warmly in the message field.",
-    output_schema=Greeting,
-)
-```
-
-`LiteLlm()` に渡したキーワード引数は LiteLLM の `completion()` にそのまま渡されます。この記事ではここで `temperature` と `seed` を指定して結果を固定しました。
-
-# ADK で実行したときの症状
-
-このエージェントを `adk run` で実行し、「こんにちは！」と送りました。
-
-<!-- TODO: 実行結果に置き換える。待ち時間、イベントの finish_reason（MAX_TOKENS）、途中で切れた JSON、検証エラーの有無 -->
-
-```text
-（ここに adk run の出力）
-```
-
-<!-- TODO: 秒数を記入 -->
-返ってくるまでに約 ◯ 秒かかり、イベントの `finish_reason` は `MAX_TOKENS` でした。返ってきた JSON は `message` の閉じ引用符のあとで途切れていました。
-
-`MAX_TOKENS` は、出力がトークン数の上限に達して打ち切られたことを示します。ADK で `max_tokens`（ADK の設定では `max_output_tokens`）を指定しないと、vLLM はコンテキスト長から入力の長さを引いた残りすべてを上限にします。この検証では `--max-model-len 2048` を指定したので上限は 2,000 トークンほどですが、本番のようにコンテキスト長が長いサーバーでは、上限に達するまでに何分もかかります。そのあいだ利用者には、レスポンスが返ってこないように見えます。
-
-では、上限に達するまで、モデルは何を出していたのでしょうか。
-
-# JSON を閉じられないのになぜ空白は出せるのか
-
-レスポンスに期待しているのは、挨拶文 `message` と補足 `note` の 2つです。
-上記のプログラムでは、ADK は LiteLLM 経由で strict な JSON Schema を送ります。そのため、Python では省略できる `note: str | None = None` も必須キーになります。
-
-`note` がないときの完成形は以下のようになります
+挨拶文の `message` と補足の `note` を返してもらいます。補足がなければ、次のように `null` を入れてほしいところです。
 
 ```json
 { "message": "こんにちは！", "note": null }
 ```
 
-利用者の入力を「こんにちは！」に固定し、ADK が vLLM に送る `messages` と `response_format` を記録しました。その内容を vLLM に直接送り、温度 1、seed 115、`max_tokens` 1,024 で得られた出力がこちらです。末尾の空白は省いています。
+この形式を `response_format` の JSON Schema で指定します。`note` の値には `null` を許していますが、`required` に含めているので、キー自体は省略できません。一方、system メッセージで指定した項目は `message` だけです。
 
-```text
-{
-"message": "こんにちは！私はgreeting_agentです。今日はどのようなご用件でしょうか？😊"
-```
-
-モデルは挨拶を 23 トークンで書き、`message` の閉じ引用符まで出力しました。そのあとに続いたのは、改行とスペース 2 個の繰り返しです。改行のトークン 501 個と 2 スペースのトークン 500 個が交互に並び、残りの **1,001 トークン（空白 1,501 文字）** を使い切りました。`note` を書く前に、`finish_reason: "length"` で終了しています。
-<!-- TODO: 秒数を記入 -->
-この Mac では 1,024 トークンを出し切るまでに約 ◯ 秒かかりました。
-
-## xgrammar が許すトークン
-
-この位置で `}` を出すと、必須の `note` が欠けます。実際の出力トークン ID を先頭から xgrammar 0.2.8 に入れ直して、閉じ引用符の直後で次に選べるトークンを調べました。
-
-| 次の候補           | xgrammar の判定 |
-| ------------------ | --------------- |
-| `}`、終了トークン  | 禁止            |
-| `,`                | 許可            |
-| 空白だけのトークン | 97 種を許可     |
-
-カンマを選べば `note` に進めます。一方、JSON では値とカンマの間に空白を置けるので、改行を選んでも次の位置でまた改行を選べます。実際に続いた 1,001 トークンはすべて文法に沿っていました。
-
-## モデルが選びたかったトークン
-
-では、モデル自身は閉じ引用符の直後に何を出したかったのでしょうか。同じ位置から制約を外して、次のトークンの logprobs を取りました。
-
-<!-- TODO: 実測値に置き換える -->
-
-| 次のトークン | 確率 |
-| ------------ | ---: |
-| `}`          |    ◯ |
-| 改行         |    ◯ |
-| `,`          |    ◯ |
-
-制約がなくても、greedy で選ばれるのは改行でした。モデルは `note` を書かずに、JSON を改行してから `}` で閉じようとしています。ところが、改行のあとで `}` を出そうとしても、xgrammar はそれを禁止します。禁止されたトークンを除くと、残った候補の中では空白が最も選ばれやすく、`,` はわずかな確率しか持ちません。そのため、空白を出して、また `}` を禁止されて空白を出す、という繰り返しになります。
-
-温度 1 では各位置で `,` を引く確率がわずかにあります。その確率を p とすると、n トークンのあいだ一度も `,` を引かない確率は (1 − p)^n です。p が小さいと、上限までに抜け出せないことが起きます。
-
-## モデルは `note` が必須だと知らない
-
-モデルが `note` を書かずに閉じようとするのは、`note` が必須だと知らないからです。
-
-今回使った vLLM 0.34.0 の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは xgrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/renderers/params.py#L113-L115) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/renderers/params.py#L149-L154)には含まれません。
-
-モデルに届くのは、ADK の指示文「Greet the user warmly in the message field.」と利用者の入力だけです。指示文が触れているのは `message` だけです。そのため、モデルは挨拶を書き終えた時点で JSON を閉じようとします。一方、xgrammar はスキーマを知っているので、`note` のない JSON を閉じさせません。モデルと xgrammar が別々の情報で動いているために、次の流れでループに入ります。
-
-1. スキーマがプロンプトに入らないので、モデルは `note` が必須だと知らない。
-2. モデルは `message` を書き終えると `}` で JSON を閉じようとするが、`note` が欠けるので xgrammar がそれを禁止する。
-3. JSON の文法では空白なら許されるので、モデルは改行や空白を出し続け、トークンの上限に達する。
-
-## どのくらいの頻度で起きるのか
-
-同じリクエストを温度 1、seed 101〜120 の 20 回で送ると、既定の設定では 19 回が完了しました。この小さなスキーマで失敗したのは 20 回に 1 回で、ここで見せた seed 115 はその 1 回です。
-
-件数だけを見ると、まれな失敗に見えます。この記事の論拠は件数ではなく、上で示したトークン単位の解析です。`}` が禁止され、空白が許される位置にモデルがいる限り、どのリクエストでも同じことが起こりえます。
-
-<!-- TODO（任意）: 必須項目を増やしたスキーマで同じ 20 回を測り、結果を追記する -->
-
-# スキーマをプロンプトにも書く
-
-原因がモデルにスキーマが届かないことなら、スキーマをプロンプトにも書けば防げるはずです。vLLM の [Structured Outputs のドキュメント](https://docs.vllm.ai/en/v0.34.0/features/structured_outputs/)にも、スキーマと各項目の埋め方をプロンプトにも示すと結果の改善につながる場合がある、という Tip が載っています。
-
-そこで、API に渡すスキーマを一行の JSON にして system メッセージの末尾にも追加し、全項目をプロパティ順に返すよう指示しました。同じ「こんにちは！」と seed 115 で、今度は 30 トークンで `note` まで含む JSON が完成しました。
-
-<!-- TODO: 実際の出力に置き換える -->
-
-```json
-（ここに 30 トークンで書き終えた JSON）
-```
-
-## ADK で使う
-
-ADK では、`before_model_callback` でモデルに送る前のリクエストに手を加えられます。`output_schema` のスキーマを指示文に書き足すコードは次のとおりです。
-
-```python
-import json
-
-from google.adk import Agent
-from google.adk.agents.callback_context import CallbackContext
-from google.adk.models import LlmRequest, LlmResponse
-from google.adk.models.lite_llm import LiteLlm
-from google.genai import types
-from pydantic import BaseModel
-
-class Greeting(BaseModel):
-    message: str
-    note: str | None = None
-
-def add_schema_to_instruction(
-    callback_context: CallbackContext, llm_request: LlmRequest
-) -> LlmResponse | None:
-    schema = json.dumps(Greeting.model_json_schema(), ensure_ascii=False)
-    llm_request.append_instructions([
-        "Respond with a single JSON object that conforms to this JSON Schema. "
-        'Output every property in the order listed under "properties", '
-        "and nothing else:\n" + schema
-    ])
-    return None  # None を返すと、書き換えたリクエストでモデルを呼び出す
-
-root_agent = Agent(
-    name="greeting_agent",
-    model=LiteLlm(
-        model="openai/gemma-4-e4b",
-        api_base="http://127.0.0.1:18297/v1",
-        api_key="local-probe",
-    ),
-    instruction="Greet the user warmly in the message field.",
-    output_schema=Greeting,
-    before_model_callback=add_schema_to_instruction,
-    # 万一ループしても、待ち時間がコンテキスト長に比例しないよう上限を置く
-    generate_content_config=types.GenerateContentConfig(max_output_tokens=512),
-)
-```
-
-ADK 経由でも同じ seed で呼び出すと、スキーマを書き足す前は `MAX_TOKENS`、書き足したあとは `STOP` がイベントに記録されました。
-
-`max_output_tokens` は、空白のループそのものは防ぎません。ただ、上限を置いておけば、ループしたときの待ち時間がコンテキスト長に比例して延びることはなくなります。
-
-## サーバー側で空白を制限する
-
-プロンプトを変えずに、xgrammar が許す空白をサーバー側で制限する方法も試しました。起動コマンドの `--structured-outputs-config` に `disable_any_whitespace` を足して、サーバーを再起動します。
-
-```bash
---structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}'
-```
-
-温度 1、同じ 20 シード（101〜120）での結果です。`stop` で終了し、かつ JSON がスキーマに適合した回数を数えました。
-
-| 挨拶の指示文           | xgrammar の空白設定 | 完了数 |
-| ---------------------- | ------------------- | -----: |
-| 挨拶の指示だけ         | 既定                |  19/20 |
-| スキーマと項目順を追記 | 既定                |  20/20 |
-| 挨拶の指示だけ         | 空白を制限          |  18/20 |
-| スキーマと項目順を追記 | 空白を制限          |  20/20 |
-
-20 回の試行で 18、19、20 という差は偶然でも十分に出る範囲です。この表から言えるのは、スキーマを指示文に書いた 2 条件では 40 回すべてが完了した、ということです。
-
-既定の設定でも、温度 0（greedy）では完了しました。スキーマを指示文に書き足すと、空白が続いた seed 115 も完了しました。
-
-空白の制限だけを有効にした条件では、seed 108 と 115 が別の位置で上限に達しました。この 2 件は `message` の文字列を閉じる前に絵文字を出し続けています。`disable_any_whitespace` が制限するのは、JSON の構文上の空白だけです。文字列の中身は制限を受けないので、`}` を禁止された状態から逃げる先が、構文上の空白から文字列の中に移っただけでした。
-
-文字列の中でのループを抑えるには、スキーマに `maxLength` を付けて文字列の長さを制限する方法があります。Pydantic では `Field(max_length=200)` のように書くと、スキーマに `maxLength` が入ります。ただし、どのくらいの長さで切るのが妥当かは項目ごとに違ううえ、上限で切られた文字列は途中で終わります。根本の対策はモデルにスキーマを知らせることです。
-
-## 再現用のファイル
-
-:::details 挨拶の例を curl で再現する
-
-起動コマンドは「vLLM でモデルを起動する」の節のものを使いました。
-以下を `request.json` に保存します。system メッセージの後半は、ADK 2.9.2 が加えたエージェント名です。`return_token_ids` は、出力を xgrammar で入れ直すために指定しました。
+以下を `request.json` に保存します。`return_token_ids` は後で出力を解析するための指定です。
 
 ```json
 {
@@ -369,28 +159,197 @@ jq '{finish_reason: .choices[0].finish_reason,
      tail: .choices[0].message.content[-60:]}' response.json
 ```
 
-スキーマを指示文にも書く条件では、次のコードでリクエストを作り、curl のファイル名を `@request-with-schema.json` に替えます。
+手元では約 62 秒後に次の結果が返りました。末尾の改行は JSON の中で `\n` と表示されます。
 
-```python
-import json
-from pathlib import Path
-
-body = json.loads(Path("request.json").read_text(encoding="utf-8"))
-schema = body["response_format"]["json_schema"]["schema"]
-body["messages"][0]["content"] += (
-    "\n\nRespond with a single JSON object that conforms to this JSON Schema. Output every property in the order listed under \"properties\", and nothing else:\n"
-    + json.dumps(schema, ensure_ascii=False)
-)
-Path("request-with-schema.json").write_text(
-    json.dumps(body, ensure_ascii=False), encoding="utf-8"
-)
+```json
+{
+  "finish_reason": "length",
+  "completion_tokens": 1024,
+  "tail": "  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n"
+}
 ```
+
+`finish_reason` が `length` なので、出力は上限で打ち切られています。末尾の空白を取り除いてみます。
+
+```bash
+jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' response.json
+```
+
+```text
+{
+"message": "こんにちは！私はgreeting_agentです。今日はどのようなご用件でしょうか？😊"
+```
+
+モデルは挨拶を 23 トークンで書き、`message` の閉じ引用符まで出力しました。そのあとに続いたのは、改行とスペース 2 個の繰り返しです。改行のトークン 501 個と 2 スペースのトークン 500 個が交互に並び、残りの **1,001 トークン（空白 1,501 文字）** を使い切りました。`note` を書く前に、`finish_reason: "length"` で終了しています。
+
+# JSON が閉じないまま空白を出せる仕組み
+
+## XGrammar が許すトークン
+
+この位置で `}` を出すと、必須の `note` が欠けます。実際の出力トークン ID を先頭から XGrammar 0.2.9 に入れ直して、閉じ引用符の直後で次に選べるトークンを調べました。
+
+許可されたトークン ID は 102 個でした。内訳は空白だけのものが 97 個、カンマを含むものが 5 個です。後者にはカンマ単体のほか、空白や引用符とカンマがひとつになったトークンもあります。
+
+同じ位置で、スキーマの `required` から `note` だけを外して比較しました。
+
+| 必須キー          | `}`  | 終了トークン（EOS） | `,`  | 空白だけのトークン |
+| ----------------- | ---- | ------------------- | ---- | ------------------ |
+| `message`、`note` | 禁止 | 禁止                | 許可 | 97 個              |
+| `message` のみ    | 許可 | 禁止                | 許可 | 97 個              |
+
+`note` を省略できると、ここで `}` を出せます。どちらの場合もまだ JSON を閉じていないので、EOS は選べません。
+
+`note` が必須でも、カンマを選べば次の項目に進めます。一方、JSON では値とカンマの間に空白を置けるので、改行を選んでも次の位置でまた改行を選べます。実際に続いた 1,001 トークンはすべて文法に沿っていました。候補の数だけでは、モデルがそれぞれを選ぶ確率まではわかりません。
+
+## 指示文に `note` は含まれていたか
+
+今回使った vLLM 0.35.0 の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L118-L120) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L156-L161)には含まれません。
+
+先ほどの指示文には `note` が登場しません。挨拶だけで指示を満たせても、文法上はまだ JSON を閉じられません。これが空白の繰り返しに関係していると考え、指示文を変えてみました。
+
+# スキーマと出力順を指示文にも書く
+
+[vLLMドキュメントの構造化出力](https://docs.vllm.ai/en/stable/features/structured_outputs/) には以下のようなことが書いてあります。
+
+> While not strictly necessary, normally it's better to indicate in the prompt the JSON schema and how the fields should be populated. This can improve the results notably in most cases.
+> （厳密には必須ではありませんが、通常はプロンプトにJSONスキーマと、各フィールドにどのような値を入力すべきかを明記しておく方が良いでしょう。これにより、ほとんどの場合、結果が著しく向上します。）
+
+`response_format` はそのままにして、同じスキーマを 1 行の JSON に変換し、すべての項目を順番に返すように system メッセージに追記します。
+
+```bash
+jq '.messages[0].content += ("\n\nRespond with a single JSON object that conforms to this JSON Schema. Output every property in the order listed under \"properties\", and nothing else:\n" + (.response_format.json_schema.schema | tojson))' request.json > with-schema.json
+
+curl -fsS http://127.0.0.1:18297/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  --data-binary @with-schema.json > fixed.json
+
+jq '{finish_reason: .choices[0].finish_reason,
+     completion_tokens: .usage.completion_tokens,
+     result: (.choices[0].message.content | fromjson)}' fixed.json
+```
+
+同じ seed 115 で、今度は約 1.6 秒で JSON が完成しました。
+
+```json
+{
+  "finish_reason": "stop",
+  "completion_tokens": 25,
+  "result": {
+    "message": "こんにちは！どのようなご用件でしょうか？喜んでお手伝いさせていただきますね！",
+    "note": null
+  }
+}
+```
+
+# 蔵書検索でも空白は続くのか
+
+挨拶の例では症状が出た seed を選びました。次は seed、temperature、出力上限をリクエストで指定せず、図書館の蔵書検索を試します。
+
+夏目漱石の本を 3 冊、貸出状況とともに提示して「夏目漱石の本で、今借りられるものはありますか？」と尋ねました。貸出可能なのは『こころ』の 1 冊です。書名や著者を配列 `items` に入れ、件数 `total_count`、要約 `summary`、補足 `note` と続くスキーマを用意しました。
+
+:::details 蔵書検索のリクエストと実行手順
+
+以下を `library.json` に保存します。
+
+```json
+{
+  "model": "gemma-4-e4b",
+  "messages": [
+    {
+      "role": "system",
+      "content": "あなたは図書館の蔵書検索アシスタントです。蔵書データをもとに、利用者の質問に答えてください。"
+    },
+    {
+      "role": "user",
+      "content": "蔵書データ:\n- 『こころ』夏目漱石、1914年、貸出可\n- 『坊っちゃん』夏目漱石、1906年、貸出中\n- 『三四郎』夏目漱石、1908年、予約あり\n\n質問: 夏目漱石の本で、今借りられるものはありますか？"
+    }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "SearchResult",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "query_type": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "year": {
+                  "type": "integer"
+                },
+                "availability": {
+                  "type": "string",
+                  "enum": ["available", "checked_out", "reserved"]
+                }
+              },
+              "required": ["title", "author", "year", "availability"],
+              "additionalProperties": false
+            }
+          },
+          "total_count": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": ["query_type", "items", "total_count", "summary", "note"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+A はこのまま送ります。B では挨拶と同じ指示を加えます。C は A から `note` の定義と必須指定を削除します。
+
+```bash
+cp library.json A.json
+jq '.messages[0].content += ("\n\nRespond with a single JSON object that conforms to this JSON Schema. Output every property in the order listed under \"properties\", and nothing else:\n" + (.response_format.json_schema.schema | tojson))' library.json > B.json
+jq '.response_format.json_schema.schema |= (del(.properties.note) | .required -= ["note"])' library.json > C.json
+
+for condition in A B C; do
+  curl -fsS http://127.0.0.1:18297/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    --data-binary "@$condition.json" -o "result-$condition.json"
+  jq '{finish: .choices[0].finish_reason, tokens: .usage.completion_tokens,
+       tail: .choices[0].message.content[-60:]}' "result-$condition.json"
+done
+```
+
+上のループは各条件を 1 回ずつ実行します。集計時は ABC、BCA、CAB と順序をずらしながら、各条件を 20 回ずつ実行しました。
 
 :::
 
-:::details 閉じ引用符の直後で xgrammar が許すトークンを数える
+<!-- results -->
 
-`response.json` の出力トークン ID を xgrammar に入れ直し、`message` の閉じ引用符の直後で許されるトークンを数えます。vllm-metal に同梱の Python には xgrammar と torch が入っているので、それで実行しました。
+# 補足資料
+
+:::details 閉じ引用符の直後で XGrammar が許すトークンを数える
+
+`response.json` の出力トークン ID を XGrammar に入れ直し、`message` の閉じ引用符の直後で許されるトークンを数えます。vllm-metal に同梱の Python には XGrammar と torch が入っているので、それで実行しました。次のコードを `count_allowed.py` に保存します。
 
 ```python
 import json
@@ -402,10 +361,12 @@ import torch
 import xgrammar as xgr
 from transformers import AutoConfig, AutoTokenizer
 
-model_dir = Path(sys.argv[1]).expanduser()  # ~/gemma-4-e4b-it-8bit
+model_dir = Path(sys.argv[1]).expanduser()  # /tmp/gemma-4-e4b-it-8bit
 request = json.loads(Path("request.json").read_text(encoding="utf-8"))
 response = json.loads(Path("response.json").read_text(encoding="utf-8"))
 schema = request["response_format"]["json_schema"]["schema"]
+# note を省略できる場合と比較するには次の行のコメントを外す
+# schema["required"] = ["message"]
 out_ids = response["choices"][0]["token_ids"]
 
 tok = AutoTokenizer.from_pretrained(model_dir)
@@ -447,87 +408,7 @@ print("残りも受理:", all(matcher.accept_token(t) for t in out_ids[k:]))
 ```
 
 ```bash
-/opt/homebrew/opt/vllm-metal/libexec/bin/python3 count_allowed.py ~/gemma-4-e4b-it-8bit
-```
-
-:::
-
-:::details 閉じ引用符の直後の logprobs を取る
-
-制約を外すため、Completions API にチャットテンプレート適用済みのトークン ID を直接渡します。`response.json` の `prompt_token_ids` と、出力の閉じ引用符までのトークン ID をつなげて送ります。`k` は前のスクリプトで表示した値です。
-
-```python
-import json
-import sys
-import urllib.request
-from pathlib import Path
-
-k = int(sys.argv[1])
-response = json.loads(Path("response.json").read_text(encoding="utf-8"))
-prompt = response["prompt_token_ids"] + response["choices"][0]["token_ids"][:k]
-
-body = {
-    "model": "gemma-4-e4b",
-    "prompt": prompt,
-    "max_tokens": 1,
-    "temperature": 0,
-    "logprobs": 20,
-}
-req = urllib.request.Request(
-    "http://127.0.0.1:18297/v1/completions",
-    data=json.dumps(body).encode("utf-8"),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req) as res:
-    result = json.load(res)
-
-top = result["choices"][0]["logprobs"]["top_logprobs"][0]
-for token, logprob in sorted(top.items(), key=lambda x: -x[1]):
-    print(repr(token), f"{2.718281828 ** logprob:.4f}")
-```
-
-:::
-
-:::details 20 シードで完了数を数える
-
-`request.json` と `request-with-schema.json` を、seed 101〜120 で送ります。`finish_reason` が `stop` で、かつ出力がスキーマに適合したものを完了と数えます。空白の設定を変えるときは、サーバーを再起動してからもう一度実行します。
-
-```python
-import json
-import urllib.request
-from pathlib import Path
-
-import jsonschema
-
-URL = "http://127.0.0.1:18297/v1/chat/completions"
-
-def run(path: str) -> None:
-    base = json.loads(Path(path).read_text(encoding="utf-8"))
-    schema = base["response_format"]["json_schema"]["schema"]
-    ok = []
-    for seed in range(101, 121):
-        body = {**base, "seed": seed}
-        body.pop("return_token_ids", None)
-        req = urllib.request.Request(
-            URL,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req) as res:
-            choice = json.load(res)["choices"][0]
-        done = False
-        if choice["finish_reason"] == "stop":
-            try:
-                jsonschema.validate(json.loads(choice["message"]["content"]), schema)
-                done = True
-            except (json.JSONDecodeError, jsonschema.ValidationError):
-                pass
-        print(path, seed, choice["finish_reason"], "完了" if done else "未完了")
-        ok.append(done)
-    print(f"{path}: {sum(ok)}/{len(ok)}")
-
-run("request.json")
-run("request-with-schema.json")
+/opt/homebrew/opt/vllm-metal/libexec/bin/python3 count_allowed.py /tmp/gemma-4-e4b-it-8bit
 ```
 
 :::
@@ -544,12 +425,8 @@ run("request-with-schema.json")
 - [#67820 Render response_format in the DeepSeek V4/V4.1 prompt like the reference encoder](https://github.com/vllm-project/vllm/pull/67820)（PR）
 - [vLLM のドキュメント：Structured Outputs](https://docs.vllm.ai/en/v0.34.0/features/structured_outputs/)（スキーマをプロンプトにも示す Tip）
 
-後ろの 2 つの PR は特定のモデルについて `response_format` をプロンプトに反映するものです。汎用のレンダラーでは、今も利用者がスキーマを指示文に書く必要があります。
+# まとめ
 
-## まとめ
+構造化出力の応答に時間がかかるときは、まず `finish_reason` と出力の末尾を一緒に確認してみてください。`length` で終わり、改行とスペースばかりが並んでいたら、空白を取り除くとどの項目まで書けていたかがわかります。
 
-この挨拶エージェントで応答が返らなかったとき、モデルは挨拶文を書き終えていました。スキーマを知らないモデルが `}` で閉じようとし、xgrammar がそれを禁止したため、必須の `note` に進む手前で空白を選び続けていました。上限の 1,024 トークンに達してから、途中で切れた JSON が返ってきます。
-
-対策はスキーマを指示文にも書くことです。ADK では `before_model_callback` で書き足せます。あわせて `max_output_tokens` を指定しておくと、ループしたときの待ち時間を抑えられます。サーバー側で空白を制限しても、文字列の中でのループは防げませんでした。
-
-試したのは Gemma 4 E4B だけですが、スキーマがプロンプトに入らない限り、ほかのモデルでも同じことが起こりえます。応答が返らないときは、`finish_reason` と出力の末尾を一緒に見ると、どの項目で何が起きたかを切り分けられます。
+今回の Gemma 4 E4B では、`response_format` に渡したスキーマを指示文にも書き、すべての項目を順番に出力するように伝えると、途中で止まっていた挨拶が完成しました。`max_tokens` で出力量に上限を設けておくと、繰り返しが起きたときの待ち時間も抑えられます。
