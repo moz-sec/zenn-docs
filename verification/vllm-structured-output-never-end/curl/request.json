@@ -1,0 +1,51 @@
+{
+  "model": "gemma-4-e4b",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Greet the user warmly in the message field.\n\nYou are an agent. Your internal name is \"greeting_agent\"."
+    },
+    {
+      "role": "user",
+      "content": "こんにちは！"
+    }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "Greeting",
+      "strict": true,
+      "schema": {
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          }
+        },
+        "required": [
+          "message",
+          "note"
+        ],
+        "title": "Greeting",
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  },
+  "temperature": 1,
+  "seed": 115,
+  "max_tokens": 1024,
+  "return_token_ids": true
+}

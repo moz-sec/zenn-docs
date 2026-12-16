@@ -1,0 +1,11 @@
+[project]
+name = "greeting-agent"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "google-adk==2.15.1",
+    "google-genai==2.34.0",
+    "jsonschema==4.26.0",
+    "litellm==1.109.5",
+    "pydantic==2.14.4",
+]

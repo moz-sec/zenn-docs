@@ -1,0 +1,49 @@
+# vLLM の構造化出力の検証
+
+記事の [curl による再現手順](./curl/README.md) と [実測データ](./curl/results.jsonl) は curl ディレクトリにあります。以下は ADK 経由の検証記録です。
+
+記事「vllm-structured-output-never-end」のための検証用ディレクトリです。
+
+## 目的
+
+[蔵書検索の検証手順と実測結果（3 条件 × 20 回）](./library.md)
+
+vLLM の構造化出力に関する挙動と、その再現条件を検証します。
+
+エージェントへの指示は日本語です。英語の指示を使った検証と比較する際は、プロンプトが異なる点に注意してください。
+
+## 再現手順
+
+`127.0.0.1:18297` でモデル名 `gemma-4-e4b` の vLLM サーバーを起動し、次を実行します。認証を必要としないローカルサーバーでも、LiteLLM のクライアントには仮の API キーが必要です。
+
+```bash
+cd verification/vllm-structured-output-never-end/greeting-agent
+uv sync
+uv run adk run app 'Hello'
+```
+
+記事の英語の指示文で再現する場合は、同じディレクトリで次を実行し、「こんにちは！」と入力します。`reproduction/agent.py` は temperature 1、seed 115、出力上限 1,024 トークンを指定しています。
+
+```bash
+uv run adk run reproduction
+```
+
+ADK 2.15.1 と LiteLLM 1.109.5 では、約 61 秒後に `MAX_TOKENS` で終了し、`message` の後に空白が続く未完了の JSON が返りました。生成結果は環境やモデルの状態によって変わる可能性があります。
+
+元の発生時と同様に seed、temperature、出力上限を指定しない場合は、`uv run adk run default_reproduction` を実行します。同じ環境で「こんにちは！」を 21 回試したところ、すべて `STOP` で終了し、今回の試行では症状を再現できませんでした。
+
+## 必須項目を増やした場合の比較
+
+英語の指示文と入力は同じまま、`Greeting` に文字列型の必須項目 `language`、`tone`、`intent`、`follow_up` を追加しました。seed、temperature、出力上限はどちらも指定していません。前述の 21 回とは別に、次のコマンドを各 5 回実行しました。
+
+```bash
+uv run adk run --jsonl default_reproduction 'こんにちは！'
+uv run adk run --jsonl extended_reproduction 'こんにちは！'
+```
+
+| 項目数 | 各回の出力トークン数 | 全項目を含む JSON で STOP | 空白が続いて上限に到達 |
+| --- | --- | --- | --- |
+| 2 | 62、50、58、29、37 | 5/5 | 0/5 |
+| 6 | 74、107、128、97、87 | 5/5 | 0/5 |
+
+出力は長くなりましたが、この試行では発生頻度の差は判断できません。入れ子と配列を含む例は[蔵書検索の検証](./library.md)で扱っています。
