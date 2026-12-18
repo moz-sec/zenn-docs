@@ -73,7 +73,7 @@ VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
   --host 127.0.0.1 \
   --port 18297 \
   --language-model-only \
-  --max-model-len 2048
+  --max-model-len 1024
 ```
 
 起動したら、モデルの一覧を確認します。
@@ -84,17 +84,32 @@ curl -fsS http://127.0.0.1:18297/v1/models | jq .
 
 先ほどの起動例では `data[].id` に `gemma-4-e4b` が出力されます。
 
-# curl で空白の繰り返しを再現する
+このモデルにプロンプトを送る場合は、次のようにして送ることができます。
 
-ここからは vLLM の OpenAI 互換 API に curl で直接リクエストを送って、応答に時間がかかったときに何が生成されていたのかを調べます。
+```bash
+curl http://127.0.0.1:18297/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemma-4-e4b",
+    "messages": [
+      {"role": "user", "content": "こんにちは"}
+    ]
+  }'
+```
 
-挨拶文の `message` と補足の `note` を返してもらいます。補足がなければ、次のように `null` を入れてほしいところです。
+# curl でレスポンスがないケースを再現
+
+ここからは、構造化出力のレスポンスが返ってこない問題を再現してみます。
+
+挨拶文では、本文の `message` と補足の `note` を返してもらう必要があり、補足がなければ、次のように `null` を入れてほしい場合には、このようにスキーマを指定します。
 
 ```json
 { "message": "こんにちは！", "note": null }
 ```
 
-この形式を `response_format` の JSON Schema で指定します。`note` の値には `null` を許していますが、`required` に含めているので、キー自体は省略できません。一方、system メッセージで指定した項目は `message` だけです。
+この形式を `response_format` の JSON Schema で指定します。
+`note` の値には `null` を許していますが、`required` に含めているので、キー自体は省略できません。
+一方、systemメッセージで指定した項目は `message` だけです。
 
 以下を `request.json` に保存します。`return_token_ids` は後で出力を解析するための指定です。
 
