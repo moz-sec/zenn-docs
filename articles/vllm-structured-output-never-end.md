@@ -9,7 +9,7 @@ published: false
 # ADK で `output_schema` を指定するとレスポンスが返らない
 
 Google の [Agent Development Kit（ADK）](https://adk.dev/) でAIエージェントを開発していたときのことです。
-Gemini を使っていたときは問題なく JSON が返ってきたのに、vLLM でホストしたモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこないことがありました。
+Gemini を使っていたときは問題なく JSON が返ってきたのに、Agent Platform にデプロイした vLLM コンテナでホストしているモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこないことがありました。
 プロンプトにも、出力に指定したスキーマにも同じものを指定しています。
 
 ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと使うことができます。
@@ -370,6 +370,8 @@ inspect_next(prefix + "\n  ")
 
 :::
 
+![検証用プログラムフローチャート](/images/vllm-structured-output-never-end/3_organizing_initial_score_array.png)
+
 実行結果を見ると、**改行とスペースを出力したあとも、次の候補にまた改行が残っていました**。
 
 `"total_count": 1` の直後なら、さらに数字を続けて `10` などの整数にすることもできます。改行を入れると数値は `1` で確定しますが、JSON では値とカンマの間にいくつでも空白や改行を入れられます。例えば、次のようにカンマを別の行に書いても、JSON として正しく読み取れます。
@@ -577,9 +579,98 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
     20 stop
 ```
 
+## ADK でスキーマをプロンプトに含めるには
+
+冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK の `LiteLlm` を使って、手元の vLLM に接続します。
+
+`Greeting` では `note: str | None = None` と書いているので、Pydantic では `note` を省略できます。一方、今回の環境では ADK が OpenAI 互換 API 向けに変換したスキーマの `required` に `note` も含まれます。
+
+### `instruction` に直接書く
+
+出力形式があらかじめ決まっている場合は、Pydantic の `model_json_schema()` で取得したスキーマを `instruction` に追加できます。
+
+```python
+import json
+
+from google.adk import Agent
+from google.adk.models.lite_llm import LiteLlm
+from pydantic import BaseModel
+
+
+class Greeting(BaseModel):
+    message: str
+    note: str | None = None
+
+
+schema = Greeting.model_json_schema()
+schema["required"] = list(schema["properties"])
+schema["additionalProperties"] = False
+
+model = LiteLlm(
+    model="openai/gemma-4-e4b",
+    api_base="http://127.0.0.1:18297/v1",
+    api_key="local",
+)
+instruction = "message に挨拶を書いてください。補足がなければ note は null にしてください。"
+
+root_agent = Agent(
+    name="greeting_agent",
+    model=model,
+    instruction=(
+        instruction
+        + "\n\n次の JSON Schema に従い、properties の順にすべての項目を含む "
+        "JSON オブジェクトを 1 つだけ返してください。\n"
+        + json.dumps(schema, ensure_ascii=False)
+    ),
+    output_schema=Greeting,
+)
+```
+
+### `before_model_callback` で追加する
+
+複数のエージェントで同じ処理を使いたい場合は、[ADK の `before_model_callback`](https://adk.dev/callbacks/types-of-callbacks/) でモデルを呼び出す直前にスキーマを追加できます。先ほどの `model`、`instruction`、`Greeting` を使い、`root_agent` の定義を次のように置き換えます。この例では、ADK が LiteLLM に渡す形式に変換したスキーマを使います。
+
+```python
+from google.adk.models.lite_llm import _to_litellm_response_format
+
+
+def schema_instruction(schema, model_name):
+    response_format = _to_litellm_response_format(schema, model_name)
+    json_schema = response_format["json_schema"]["schema"]
+    return (
+        "次の JSON Schema に従い、properties の順にすべての項目を含む "
+        "JSON オブジェクトを 1 つだけ返してください。\n"
+        + json.dumps(json_schema, ensure_ascii=False)
+    )
+
+
+def add_schema_instruction(callback_context, llm_request):
+    config = llm_request.config
+    if not config or config.response_schema is None:
+        return
+    if llm_request.model != model.model:
+        return
+
+    llm_request.append_instructions([
+        schema_instruction(config.response_schema, llm_request.model)
+    ])
+
+root_agent = Agent(
+    name="greeting_agent",
+    model=model,
+    instruction=instruction,
+    output_schema=Greeting,
+    before_model_callback=add_schema_instruction,
+)
+```
+
+どちらも `output_schema` はそのまま指定します。これで、`response_format` による制約を維持しながら、モデルにも必須項目と出力順を伝えられます。
+
+なお、コールバックの例で使った `_to_litellm_response_format` は `google-adk==2.15.1` の非公開関数です。ADK のバージョンを上げるときは、引数や戻り値の形式が変わっていないか確認してください。
+
 # まとめ
 
-今回の Gemma 4 E4B での検証では、**スキーマと出力順をシステムプロンプトにも書いた条件 C で、20 回すべてが正常に終了しました。**
+今回の Gemma 4 E4B での検証では、スキーマと出力順をシステムプロンプトにも書いた条件 C で、20 回すべてが正常に終了しました。
 
 3 条件とも、同じ蔵書データと質問を使い、`response_format` に同じ JSON Schema を指定しました。入力と出力を合わせた上限は 1,024 トークンです。
 
@@ -591,9 +682,17 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 
 条件 A のレスポンスでは、`total_count` のあとに必須の `summary` と `note` が残っており、XGrammar はここで `}` を禁止しますが、カンマの前に空白を何度でも入れられるため、次の項目に進まないまま上限に達することがありました。
 
-条件 B では、項目間の空白を禁止すると、正常終了が 3 回から 17 回に増えました。ただし、文字列の中での繰り返しは残りました。
+条件 B では、項目間の空白を禁止すると、正常終了が 3 回から 17 回に増えました。ただし、文字列の中での繰り返しは残りました。また、この方法では **vLLMの起動時に設定が必要になります**。
 
-条件 C では、項目間の空白を許したまま、どの項目をどの順番で書くかをモデルにも伝えました。今回の結果から、構造化出力がなかなか返ってこないときは、まず `response_format` に指定した必須項目が、モデルの読む指示文からもわかるかを確認しようと思います。
+条件 C では、項目間の空白を許したまま、どの項目をどの順番で書くかをモデルにも伝えたところ、20回全て正常終了しました。これは、vLLM の設定に依存せず、クライアント側ですぐに変更できる内容です。
+
+今回のようなケースがあるので、vLLM にホストしたモデルで構造化出力を使う場合は、`response_format` に指定した必須項目や出力順を記載しておくのが良さそうです。
+
+最後に、冒頭の ADK で作ったエージェントの話に戻ります。プロンプトも `output_schema` も変えていないのに、Gemini から Agent Platform にデプロイした vLLM コンテナに接続先を切り替えると、なぜ応答がなかなか返ってこなくなったのでしょうか。
+
+[Google Cloud の構造化出力のドキュメント](https://docs.cloud.google.com/gemini/platform/models/capabilities/control-generated-output)には、Gemini は回答を生成するときに、スキーマに指定された項目名と説明を使うと書かれています。スキーマのサイズも入力トークンの上限に算入されるそうです。さらに、スキーマは `responseSchema` にだけ指定し、プロンプトに重ねて書くと出力の品質が下がる可能性があると説明されています。
+
+一方、vLLM では、`response_format` のスキーマは XGrammar が次のトークンを制限するために使われ、モデルが読むプロンプトには自動で追加されませんでした。条件 C でスキーマと出力順をプロンプトにも書くと 20 回すべてで正常に終了したことから、この違いが冒頭の現象にも関係していたと推察しています。
 
 # 補足資料
 
