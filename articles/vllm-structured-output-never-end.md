@@ -31,8 +31,7 @@ root_agent = Agent(
 )
 ```
 
-`model` に Gemini を指定していたあいだは、このエージェントは問題なく JSON を返していました。
-しかし、同じプロンプトと`output_schema`のまま vLLM でホストしたモデルに変えると、同じ入力を送ってもレスポンスが返ってこないことがありました。
+そこで、vLLM に直接リクエストを送って、何が起きているのかを調べてみました。
 
 # Structured Outputs
 
@@ -40,26 +39,45 @@ root_agent = Agent(
 
 JSON Schema は、JSON の構造や値が満たすべき条件を記述するための仕様です。オブジェクトにどんな項目があり、それぞれにどんな値を入れられるかを `properties` で定義し、省略できない項目の名前を `required` に並べます。
 
-ここで区別したいのが、**キーを省略できるかどうか** と、 **値に `null` を指定できるかどうか** です。`required` に含まれるキーは、値に `null` が許されていても必ず出力する必要があります。
+例えば、挨拶の本文を表す `message` と補足の `note` を必ず返し、補足がなければ `null` を入れるとします。
 
-LLM は、入力とそこまでに生成した文章をもとに、次のトークンの候補ごとにスコアを計算します。そのスコアをもとにトークンを 1 つ選び、生成した文章の末尾に加える処理を繰り返します。このとき、次のトークンを選ぶ前に、指定した形式に違反する候補を除外する方法を **制約付きデコーディング** と呼びます。具体的には、選べない候補のスコア（logits）を負の無限大（`-inf`）にして、選ばれる確率を 0 にします。この処理をマスクと呼びます。
+```json
+{
+  "message": "こんにちは！",
+  "note": null
+}
+```
 
-vLLM では、制約付きデコーディングのバックエンドとして [XGrammar](https://xgrammar.mlc.ai/docs/latest/using_xgrammar/engine_integration.html)、[Guidance](https://github.com/guidance-ai/guidance)、[Outlines](https://github.com/dottxt-ai/outlines) を利用できます。
-[既定値は `auto`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/structured_outputs.py) になっており、今回のように JSON Schema を指定すると、vLLM はまず XGrammar で処理できるかを確認します。対応できない場合は、スキーマの内容やトークナイザーに応じて [Guidance や Outlines での処理を試みます](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/sampling_params.py#L1389-L1439)。
+この条件を JSON Schema で表すと、次のようになります。
 
-![LLMのトークン生成のしくみ](/images/vllm-structured-output-never-end/1_llm_token_generation_works.png)
+```json
+{
+  "type": "object",
+  "properties": {
+    "message": { "type": "string" },
+    "note": { "type": ["string", "null"] }
+  },
+  "required": ["message", "note"]
+}
+```
 
-ここでは XGrammar を使う場合に、リクエストの `messages` と `response_format` がそれぞれどのように使われるかを見ていきます。
-`messages` はチャットテンプレートで整形され、モデルの入力になります。一方、XGrammar は `response_format` に指定した JSON Schema を文法に変換し、そこまでに生成されたトークンの列に続けられる候補を判定します。vLLM が次のトークンを 1 つ選ぶと、XGrammar はそのトークンを受け取って文法の状態を更新します。
-ここでのポイントは、**スキーマを使って候補を絞っても、スキーマの内容がモデルの読む指示文に含まれるとは限らない**ことです。
+ここで区別したいのが、**キーを省略できるかどうか**と、**値に `null` を指定できるかどうか**です。`note` の値には `null` を指定できますが、`required` に `note` が含まれているので、`{"message": "こんにちは！"}` だけではこのスキーマを満たしません。
 
-![vLLMの構造化出力フローチャート](/images/vllm-structured-output-never-end/2_vllm_structured_output_flowchart.png)
+vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schema` を指定し、回答の形式を JSON Schema で定義できます。
 
-# curl でレスポンスがないケースを再現
+# curl で問題を再現する
 
-まずは、vLLM でモデルを起動します。GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
+冒頭の挨拶の例を ADK を使わずに curl で試したところ、すべて正常にレスポンスが返ってきて、問題を再現できませんでした。そこで、構造化出力を少し複雑にして、同じ症状を再現できた図書館の蔵書検索を例に見ていきます。
 
-今回は、モデルに Gemma 4 E4B を 8 bit に量子化した MLX 版 を使うため、事前にダウンロードしておきます。
+## 検証環境
+
+GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
+
+モデルには Gemma 4 E4B を 8 bit に量子化した MLX 版を使いました。起動時に `--max-model-len 1024` を指定し、入力と出力を合わせた上限を 1,024 トークンにしています。
+
+:::details モデルのダウンロードと vLLM の起動・動作確認
+
+まず、モデルをダウンロードします。
 
 ```bash
 hf download mlx-community/gemma-4-e4b-it-8bit --local-dir /tmp/gemma-4-e4b-it-8bit
@@ -99,7 +117,9 @@ curl -fsS http://127.0.0.1:18297/v1/chat/completions \
 
 `choices[].message` にモデルの応答メッセージが出力されます。
 
-挨拶の例で構造化出力を試みても、すべて正常に終了し、レスポンスが返ってこない問題が発生しませんでした。そこで、構造化出力を少し複雑にし、レスポンスが返ってこない症状を再現できた図書館の蔵書検索を例に、何が起きていたのかを見ていきます。
+:::
+
+## 蔵書検索の結果を構造化出力する
 
 夏目漱石の本を 3 冊、貸出状況とともにモデルに渡し、「夏目漱石の本で、今借りられるものはありますか？」と尋ねます。期待する出力は次のような JSON です。
 
@@ -123,6 +143,8 @@ curl -fsS http://127.0.0.1:18297/v1/chat/completions \
 `summary` まで読めば、今借りられる本が『こころ』の 1 冊だとわかります。ただし、スキーマでは補足の `note` も `required` に含めています。補足がなければ `null` を指定できますが、キー自体は省略できません。
 
 まずは `response_format` だけにスキーマを指定します。システムプロンプトでは蔵書データをもとに質問に答えるように指示し、出力する項目については触れません。これを `request.json` に保存しておきます。
+
+:::details request.json の全文
 
 ```json
 {
@@ -196,9 +218,9 @@ curl -fsS http://127.0.0.1:18297/v1/chat/completions \
 }
 ```
 
-この `request.json` を条件 A とします。条件 B ではこのファイルから指示文を変更したリクエストを作り、条件 C では元のファイルをそのまま使います。
+:::
 
-モデルが返す JSON レスポンスには所要時間が含まれていないので、[curl の `-w` オプション](https://curl.se/docs/manpage.html#-w)で `%{time_total}` を出力します。リクエストの開始からレスポンスを受け取り終えるまでの秒数を、レスポンスの JSON とは別に `.time` ファイルに保存します。
+この `request.json` を条件 A として、リクエストを 20 回送り、`finish_reason` を集計します。モデルが返す JSON レスポンスには所要時間が含まれていないので、[curl の `-w` オプション](https://curl.se/docs/manpage.html#-w)で `%{time_total}` を出力します。リクエストの開始からレスポンスを受け取り終えるまでの時間を、レスポンスの JSON とは別に `.time` ファイルに保存します。
 
 ```bash
 send_request() {
@@ -215,7 +237,9 @@ done
 jq -r '.choices[0].finish_reason' A-*.json | sort | uniq -c
 ```
 
-20 回のうち 3 回は正常に終了したものの、残りの 17 回は `length` で、生成が上限に達していました。
+## レスポンスの中身を確認する
+
+20 回のうち 3 回は正常に終了したものの、残りの 17 回は `length` で、出力が上限に達していました。
 
 ```text
     17 length
@@ -223,7 +247,7 @@ jq -r '.choices[0].finish_reason' A-*.json | sort | uniq -c
 ```
 
 vLLM の起動時に `--max-model-len 1024` を指定したので、入力と出力を合わせた上限は 1,024 トークンです。果たして、そんなに長いレスポンスを返していたのでしょうか。
-レスポンスを受け取り終えるまでに 60 秒かかっているケースの出力トークン数と出力を確認します。
+レスポンスを受け取り終えるまでに 60 秒かかっていた A-2.json の出力トークン数と出力を確認します。
 
 ```bash
 jq '{finish_reason: .choices[0].finish_reason,
@@ -239,7 +263,7 @@ jq '{finish_reason: .choices[0].finish_reason,
 }
 ```
 
-末尾には改行とスペースが並んでいます。空白を取り除くと、どこまで書けていたかがわかります。
+`.choices[].message.content` の末尾には改行とスペースが並んでいます。空白を取り除くと、どこまで書けていたかがわかります。
 
 ```bash
 jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' A-2.json
@@ -261,11 +285,36 @@ jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' A-2.json
 
 `total_count` の値に `1` を出力したあと、改行とスペースが続いています。`summary` と `note` はどちらも必須の項目ですが、出力の 902 トークンを使い切るまで、次の項目に進めませんでした。
 
+# vLLM の構造化出力の仕組み
+
+なぜ、`summary` や `note` を出力せずに、改行とスペースを繰り返してしまうのでしょうか。これを理解するために、vLLM がどのように構造化出力を実現しているのかを見ていきます。
+
+## LLM がトークンを生成する仕組み
+
+LLM は、入力とそこまでに生成した文章をもとに、次のトークンの候補ごとにスコアを計算します。そのスコアをもとにトークンを 1 つ選び、生成した文章の末尾に加える処理を繰り返します。
+
+![LLMのトークン生成のしくみ](/images/vllm-structured-output-never-end/1_llm_token_generation_works.png)
+
+## 制約付きデコーディング
+
+次のトークンを選ぶ前に、指定した形式に違反する候補を除外する方法を **制約付きデコーディング** と呼びます。具体的には、選べない候補のスコア（logits）を負の無限大（`-inf`）にして、選ばれる確率を 0 にします。この処理をマスクと呼びます。
+
+## vLLM と XGrammar
+
+vLLM では、制約付きデコーディングのバックエンドとして [XGrammar](https://xgrammar.mlc.ai/docs/latest/using_xgrammar/engine_integration.html)、[Guidance](https://github.com/guidance-ai/guidance)、[Outlines](https://github.com/dottxt-ai/outlines) を利用できます。[デフォルト値は `auto`](https://docs.vllm.ai/en/stable/api/vllm/config/structured_outputs/#vllm.config.structured_outputs.StructuredOutputsConfig.backend) になっており、今回のように JSON Schema を指定すると、vLLM はまず XGrammar で処理できるかを確認します。対応できない場合は、スキーマの内容やトークナイザーに応じて Guidance や Outlines での処理を試みます。
+
+ここでは XGrammar を使う場合に、リクエストの `messages` と `response_format` がそれぞれどのように使われるかを見ていきます。`messages` はチャットテンプレートで整形され、モデルの入力になります。一方、XGrammar は `response_format` に指定した JSON Schema を文法に変換し、そこまでに生成されたトークンの列に続けられる候補を判定します。vLLM が次のトークンを 1 つ選ぶと、XGrammar はそのトークンを受け取って文法の状態を更新します。
+message と response_format では使われる箇所が異なるため、**スキーマを使ってトークンの候補を絞っても、スキーマの内容がモデルの読む指示文に含まれるとは限りません**。
+
+![vLLMの構造化出力フローチャート](/images/vllm-structured-output-never-end/2_vllm_structured_output_flowchart.png)
+
 # JSON が閉じないまま空白が続く理由
 
-先ほどのレスポンスで、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
+## XGrammar が許可しているトークンを調べる
 
-先ほど紹介した XGrammar は Pythonプログラム から直接呼び出せます。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。モデルにもう一度回答を生成させる必要はありません。
+先ほどの `\n` が返り続けてきたレスポンスでは、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
+
+XGrammar は Python から直接呼び出せます。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。
 
 1. `request.json` の `response_format.json_schema.schema` と Gemma 4 のトークナイザーを使い、`GrammarCompiler` で JSON Schema を文法に変換します。
 2. レスポンスの `choices[0].message.content` から末尾の空白を取り除きます。JSON が閉じていない状態のまま、この文字列を [`GrammarMatcher.accept_string()`](https://xgrammar.mlc.ai/docs/latest/api/python/grammar_matcher.html#xgrammar.GrammarMatcher.accept_string) に渡し、数字の `1` を読み終えた位置まで文法の状態を進めます。
@@ -322,16 +371,18 @@ inspect_next(prefix + "\n  ")
 
 プログラムを実行した結果、次のことがわかりました。
 
-| 調べた位置                                    | 候補の総数 | 空白だけのトークン | `,`  | `}`  | 終了トークン（EOS） |
-| --------------------------------------------- | ---------: | -----------------: | ---- | ---- | ------------------- |
-| `1` の直後                                    |     122 個 |              97 個 | 許可 | 禁止 | 禁止                |
-| `1` のあとに改行とスペース 2 個を出力した直後 |     102 個 |              97 個 | 許可 | 禁止 | 禁止                |
+| 調べた位置                                    | 候補の総数 | 空白だけのトークン | `,`      | `}`  | 終了トークン（EOS） |
+| --------------------------------------------- | ---------: | -----------------: | -------- | ---- | ------------------- |
+| `1` の直後                                    |     122 個 |              97 個 | **許可** | 禁止 | 禁止                |
+| `1` のあとに改行とスペース 2 個を出力した直後 |     102 個 |              97 個 | **許可** | 禁止 | 禁止                |
 
 `1` の直後は、さらに数字を続けて `10` などの整数にすることもできます。改行を入れると数値はそこで確定します。残った 102 個の候補のうち、カンマを含むものは 5 個、空白だけのものは 97 個でした。
 
 ここで `}` を出すと、必須としている `summary` と `note` が足りません。次の項目に進むにはカンマが必要ですが、JSON では値とカンマの間に空白をいくつでも入れられます。**改行を選んだあとも、次の候補にまた改行が残ります。** そのため、空白を出し続けても文法には違反しません。
 
-vLLM の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L118-L120) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L156-L161)には含まれません。
+## モデルは JSON Schema を認識していないのか
+
+vLLM の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.response_format) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.get_apply_chat_template_kwargs)には含まれません。
 
 蔵書検索の結果を見てみると、`items` には『こころ』が入り、`total_count` には `1` が入っています。これで「今借りられるものはありますか？」という質問には答えられています。一方、指示文には、このあとに `summary` と `note` も書く必要があるとは書かれていません。
 
@@ -372,14 +423,16 @@ done
 jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
 ```
 
-20 回のうち 17 回は正常に終了したものの、残りの 3 回は `length` で、生成が上限に達していました。条件Aと比較すると、かなり正常に終了しているケースが多いですが、それでもまだ失敗するケースがあります。
+20 回のうち 17 回は正常に終了したものの、残りの 3 回は `length` で、生成が上限に達していました。
 
 ```text
      3 length
     17 stop
 ```
 
-::: 回答に失敗しているケース
+上限に達したレスポンスのを確認すると、今度は **`summary` の文字列の中で `*` と空白が繰り返されていました** 。文字列の中ではどちらも使えるため、`disable_any_whitespace` を有効にしても、この繰り返しは防げません。
+
+:::details 条件 B で生成が打ち切られたレスポンスの例
 
 ```json
 {
@@ -423,7 +476,11 @@ jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
 }
 ```
 
-## スキーマと出力順を指示文にも書く
+:::
+
+# スキーマをプロンプトにも含める
+
+先ほど確認したように、`response_format` のスキーマはモデルの読むプロンプトに自動で追加されません。では、プロンプトにもスキーマを書いてみるとどうでしょうか。
 
 [vLLM の Structured Outputs のドキュメント](https://docs.vllm.ai/en/stable/features/structured_outputs/) には、プロンプトにも JSON Schema と各項目の埋め方を書くことが推奨されています。
 
@@ -432,7 +489,16 @@ jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
 
 条件 C として、`response_format` と同じ JSON Schema をシステムプロンプトの末尾に追加し、`properties` に並んだ順に全項目を出力するように指示します。これで、`total_count` のあとに `summary` と `note` が必要なこともモデルに伝わります。
 
-条件 A と同じ設定にしてサーバーを起動し、`request.json` から `C.json` を作ります。
+サーバーの設定を条件 A と同じに戻して再起動し、`request.json` から `C.json` を作ります。
+
+```bash
+VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
+  --served-model-name gemma-4-e4b \
+  --host 127.0.0.1 \
+  --port 18297 \
+  --language-model-only \
+  --max-model-len 1024
+```
 
 ```bash
 jq '.messages[0].content += (
@@ -478,30 +544,32 @@ for i in {1..20}; do
   send_request C.json "C-$i.json"
 done
 
-jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
+jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 ```
 
-この方法では、全てのケースでレスポンスが返ってくることが確認できました。
+この方法では、20 回すべてで `finish_reason` が `stop` になりました。
 
 ```text
     20 stop
 ```
 
-# 3つの条件の比較
+# まとめ
 
-3 つの条件とも、同じ蔵書データと質問を使い、`response_format` にも同じ JSON Schema を指定します。試行回数は各 20 回、入力と出力を合わせた上限は 1,024 トークンです。
+今回の Gemma 4 E4B での検証では、**スキーマと出力順をシステムプロンプトにも書いた条件 C で、20 回すべてが正常に終了しました。**
+
+3 条件とも、同じ蔵書データと質問を使い、`response_format` に同じ JSON Schema を指定しました。入力と出力を合わせた上限は 1,024 トークンです。
 
 | 条件 | 指示文にスキーマと出力順を追加 | `disable_any_whitespace` | 正常終了（`stop`） | 上限で打ち切り（`length`） |
 | ---- | ------------------------------ | ------------------------ | -----------------: | -------------------------: |
-| A    | なし                           | `false`（既定値）        |               3 回 |                      17 回 |
-| B    | なし                           | `true`                   |               17回 |                        3回 |
-| C    | あり                           | `false`（既定値）        |               20回 |                        0回 |
+| A    | なし                           | `false`（既定値）        |        3 回（15%） |                      17 回 |
+| B    | なし                           | `true`                   |       17 回（85%） |                       3 回 |
+| C    | あり                           | `false`（既定値）        |      20 回（100%） |                       0 回 |
 
 条件 A のレスポンスでは、`total_count` のあとに必須の `summary` と `note` が残っており、XGrammar はここで `}` を禁止しますが、カンマの前に空白を何度でも入れられるため、次の項目に進まないまま上限に達することがありました。
 
-条件 B では、同じリクエストでサーバー側の設定を変えたときに、項目間の空白の繰り返しを防げるかを確認できます。
+条件 B では、項目間の空白を禁止すると、正常終了が 3 回から 17 回に増えました。ただし、文字列の中での繰り返しは残りました。
 
-条件 C では、
+条件 C では、項目間の空白を許したまま、どの項目をどの順番で書くかをモデルにも伝えました。今回の結果から、構造化出力がなかなか返ってこないときは、まず `response_format` に指定した必須項目が、モデルの読む指示文からもわかるかを確認しようと思います。
 
 # 補足資料
 
@@ -510,7 +578,6 @@ jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
 同じような症状は vLLM の Issue でも報告されています。この問題は今回の環境だけのものではありません。
 
 - [#38696 qwen3.5 when enable response_format json_schema outputs garbled spaces](https://github.com/vllm-project/vllm/issues/38696)
-- [#40080 Gemma 4 (31B / 26B-A4B) generates infinite repetition loops, especially with structured output (JSON schema)](https://github.com/vllm-project/vllm/issues/40080)
 - [#42110 gemma4 prompts with embedded json requirements AND response_format.json_schema cause timeouts](https://github.com/vllm-project/vllm/issues/42110)
 - [#44619 Limit whitespace in JSON schema FSM to prevent runaway whitespace](https://github.com/vllm-project/vllm/pull/44619)（PR）
 - [#62723 Pass Cohere v2 response_format to the prompt renderer](https://github.com/vllm-project/vllm/pull/62723)（PR）
