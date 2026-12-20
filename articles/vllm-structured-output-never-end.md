@@ -55,7 +55,7 @@ vLLM では、制約付きデコーディングのバックエンドとして [X
 
 ![vLLMの構造化出力フローチャート](/images/vllm-structured-output-never-end/2_vllm_structured_output_flowchart.png)
 
-# vLLM でモデルを起動する
+# curl でレスポンスがないケースを再現
 
 まずは、vLLM でモデルを起動します。GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
 
@@ -82,189 +82,47 @@ VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
 curl -fsS http://127.0.0.1:18297/v1/models | jq .
 ```
 
-先ほどの起動例では `data[].id` に `gemma-4-e4b` が出力されます。
+`data[].id` に `gemma-4-e4b` が出力されます。
 
 このモデルにプロンプトを送る場合は、次のようにして送ることができます。
 
 ```bash
-curl http://127.0.0.1:18297/v1/chat/completions \
+curl -fsS http://127.0.0.1:18297/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gemma-4-e4b",
     "messages": [
       {"role": "user", "content": "こんにちは"}
     ]
-  }'
+  }' | jq .
 ```
 
-# curl でレスポンスがないケースを再現
+`choices[].message` にモデルの応答メッセージが出力されます。
 
-ここからは、構造化出力のレスポンスが返ってこない問題を再現してみます。
+挨拶の例で構造化出力を試みても、すべて正常に終了し、レスポンスが返ってこない問題が発生しませんでした。そこで、構造化出力を少し複雑にし、レスポンスが返ってこない症状を再現できた図書館の蔵書検索を例に、何が起きていたのかを見ていきます。
 
-挨拶文では、本文の `message` と補足の `note` を返してもらう必要があり、補足がなければ、次のように `null` を入れてほしい場合には、このようにスキーマを指定します。
-
-```json
-{ "message": "こんにちは！", "note": null }
-```
-
-この形式を `response_format` の JSON Schema で指定します。
-`note` の値には `null` を許していますが、`required` に含めているので、キー自体は省略できません。
-一方、systemメッセージで指定した項目は `message` だけです。
-
-以下を `request.json` に保存します。`return_token_ids` は後で出力を解析するための指定です。
+夏目漱石の本を 3 冊、貸出状況とともにモデルに渡し、「夏目漱石の本で、今借りられるものはありますか？」と尋ねます。期待する出力は次のような JSON です。
 
 ```json
 {
-  "model": "gemma-4-e4b",
-  "messages": [
+  "query_type": "search",
+  "items": [
     {
-      "role": "system",
-      "content": "Greet the user warmly in the message field.\n\nYou are an agent. Your internal name is \"greeting_agent\"."
-    },
-    {
-      "role": "user",
-      "content": "こんにちは！"
+      "title": "こころ",
+      "author": "夏目漱石",
+      "year": 1914,
+      "availability": "available"
     }
   ],
-  "response_format": {
-    "type": "json_schema",
-    "json_schema": {
-      "name": "Greeting",
-      "strict": true,
-      "schema": {
-        "properties": {
-          "message": {
-            "title": "Message",
-            "type": "string"
-          },
-          "note": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Note"
-          }
-        },
-        "required": ["message", "note"],
-        "title": "Greeting",
-        "type": "object",
-        "additionalProperties": false
-      }
-    }
-  },
-  "temperature": 1,
-  "seed": 115,
-  "max_tokens": 1024,
-  "return_token_ids": true
+  "total_count": 1,
+  "summary": "夏目漱石の作品で、現在貸出可能なのは『こころ』です。",
+  "note": null
 }
 ```
 
-```bash
-curl -fsS http://127.0.0.1:18297/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  --data-binary @request.json > response.json
+`summary` まで読めば、今借りられる本が『こころ』の 1 冊だとわかります。ただし、スキーマでは補足の `note` も `required` に含めています。補足がなければ `null` を指定できますが、キー自体は省略できません。
 
-jq '{finish_reason: .choices[0].finish_reason,
-     completion_tokens: .usage.completion_tokens,
-     tail: .choices[0].message.content[-60:]}' response.json
-```
-
-手元では約 62 秒後に次の結果が返りました。末尾の改行は JSON の中で `\n` と表示されます。
-
-```json
-{
-  "finish_reason": "length",
-  "completion_tokens": 1024,
-  "tail": "  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n"
-}
-```
-
-`finish_reason` が `length` なので、出力は上限で打ち切られています。末尾の空白を取り除いてみます。
-
-```bash
-jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' response.json
-```
-
-```text
-{
-"message": "こんにちは！私はgreeting_agentです。今日はどのようなご用件でしょうか？😊"
-```
-
-モデルは挨拶を 23 トークンで書き、`message` の閉じ引用符まで出力しました。そのあとに続いたのは、改行とスペース 2 個の繰り返しです。改行のトークン 501 個と 2 スペースのトークン 500 個が交互に並び、残りの **1,001 トークン（空白 1,501 文字）** を使い切りました。`note` を書く前に、`finish_reason: "length"` で終了しています。
-
-# JSON が閉じないまま空白を出せる仕組み
-
-## XGrammar が許すトークン
-
-この位置で `}` を出すと、必須の `note` が欠けます。実際の出力トークン ID を先頭から XGrammar 0.2.9 に入れ直して、閉じ引用符の直後で次に選べるトークンを調べました。
-
-許可されたトークン ID は 102 個でした。内訳は空白だけのものが 97 個、カンマを含むものが 5 個です。後者にはカンマ単体のほか、空白や引用符とカンマがひとつになったトークンもあります。
-
-同じ位置で、スキーマの `required` から `note` だけを外して比較しました。
-
-| 必須キー          | `}`  | 終了トークン（EOS） | `,`  | 空白だけのトークン |
-| ----------------- | ---- | ------------------- | ---- | ------------------ |
-| `message`、`note` | 禁止 | 禁止                | 許可 | 97 個              |
-| `message` のみ    | 許可 | 禁止                | 許可 | 97 個              |
-
-`note` を省略できると、ここで `}` を出せます。どちらの場合もまだ JSON を閉じていないので、EOS は選べません。
-
-`note` が必須でも、カンマを選べば次の項目に進めます。一方、JSON では値とカンマの間に空白を置けるので、改行を選んでも次の位置でまた改行を選べます。実際に続いた 1,001 トークンはすべて文法に沿っていました。候補の数だけでは、モデルがそれぞれを選ぶ確率まではわかりません。
-
-## 指示文に `note` は含まれていたか
-
-今回使った vLLM 0.35.0 の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L118-L120) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L156-L161)には含まれません。
-
-先ほどの指示文には `note` が登場しません。挨拶だけで指示を満たせても、文法上はまだ JSON を閉じられません。これが空白の繰り返しに関係していると考え、指示文を変えてみました。
-
-# スキーマと出力順を指示文にも書く
-
-[vLLMドキュメントの構造化出力](https://docs.vllm.ai/en/stable/features/structured_outputs/) には以下のようなことが書いてあります。
-
-> While not strictly necessary, normally it's better to indicate in the prompt the JSON schema and how the fields should be populated. This can improve the results notably in most cases.
-> （厳密には必須ではありませんが、通常はプロンプトにJSONスキーマと、各フィールドにどのような値を入力すべきかを明記しておく方が良いでしょう。これにより、ほとんどの場合、結果が著しく向上します。）
-
-`response_format` はそのままにして、同じスキーマを 1 行の JSON に変換し、すべての項目を順番に返すように system メッセージに追記します。
-
-```bash
-jq '.messages[0].content += ("\n\nRespond with a single JSON object that conforms to this JSON Schema. Output every property in the order listed under \"properties\", and nothing else:\n" + (.response_format.json_schema.schema | tojson))' request.json > with-schema.json
-
-curl -fsS http://127.0.0.1:18297/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  --data-binary @with-schema.json > fixed.json
-
-jq '{finish_reason: .choices[0].finish_reason,
-     completion_tokens: .usage.completion_tokens,
-     result: (.choices[0].message.content | fromjson)}' fixed.json
-```
-
-同じ seed 115 で、今度は約 1.6 秒で JSON が完成しました。
-
-```json
-{
-  "finish_reason": "stop",
-  "completion_tokens": 25,
-  "result": {
-    "message": "こんにちは！どのようなご用件でしょうか？喜んでお手伝いさせていただきますね！",
-    "note": null
-  }
-}
-```
-
-# 蔵書検索でも空白は続くのか
-
-挨拶の例では症状が出た seed を選びました。次は seed、temperature、出力上限をリクエストで指定せず、図書館の蔵書検索を試します。
-
-夏目漱石の本を 3 冊、貸出状況とともに提示して「夏目漱石の本で、今借りられるものはありますか？」と尋ねました。貸出可能なのは『こころ』の 1 冊です。書名や著者を配列 `items` に入れ、件数 `total_count`、要約 `summary`、補足 `note` と続くスキーマを用意しました。
-
-:::details 蔵書検索のリクエストと実行手順
-
-以下を `library.json` に保存します。
+まずは `response_format` だけにスキーマを指定します。システムプロンプトでは蔵書データをもとに質問に答えるように指示し、出力する項目については触れません。これを `request.json` に保存しておきます。
 
 ```json
 {
@@ -338,95 +196,314 @@ jq '{finish_reason: .choices[0].finish_reason,
 }
 ```
 
-A はこのまま送ります。B では挨拶と同じ指示を加えます。C は A から `note` の定義と必須指定を削除します。
+この `request.json` を条件 A とします。条件 B ではこのファイルから指示文を変更したリクエストを作り、条件 C では元のファイルをそのまま使います。
+
+モデルが返す JSON レスポンスには所要時間が含まれていないので、[curl の `-w` オプション](https://curl.se/docs/manpage.html#-w)で `%{time_total}` を出力します。リクエストの開始からレスポンスを受け取り終えるまでの秒数を、レスポンスの JSON とは別に `.time` ファイルに保存します。
 
 ```bash
-cp library.json A.json
-jq '.messages[0].content += ("\n\nRespond with a single JSON object that conforms to this JSON Schema. Output every property in the order listed under \"properties\", and nothing else:\n" + (.response_format.json_schema.schema | tojson))' library.json > B.json
-jq '.response_format.json_schema.schema |= (del(.properties.note) | .required -= ["note"])' library.json > C.json
-
-for condition in A B C; do
+send_request() {
   curl -fsS http://127.0.0.1:18297/v1/chat/completions \
     -H 'Content-Type: application/json' \
-    --data-binary "@$condition.json" -o "result-$condition.json"
-  jq '{finish: .choices[0].finish_reason, tokens: .usage.completion_tokens,
-       tail: .choices[0].message.content[-60:]}' "result-$condition.json"
+    --data-binary "@$1" -o "$2" \
+    -w '%{time_total}\n' > "${2%.json}.time"
+}
+
+for i in {1..20}; do
+  send_request request.json "A-$i.json"
 done
+
+jq -r '.choices[0].finish_reason' A-*.json | sort | uniq -c
 ```
 
-上のループは各条件を 1 回ずつ実行します。集計時は ABC、BCA、CAB と順序をずらしながら、各条件を 20 回ずつ実行しました。
+20 回のうち 3 回は正常に終了したものの、残りの 17 回は `length` で、生成が上限に達していました。
 
-:::
+```text
+    17 length
+     3 stop
+```
 
-<!-- results -->
+vLLM の起動時に `--max-model-len 1024` を指定したので、入力と出力を合わせた上限は 1,024 トークンです。果たして、そんなに長いレスポンスを返していたのでしょうか。
+レスポンスを受け取り終えるまでに 60 秒かかっているケースの出力トークン数と出力を確認します。
 
-# 補足資料
+```bash
+jq '{finish_reason: .choices[0].finish_reason,
+    completion_tokens: .usage.completion_tokens,
+    content: .choices[0].message.content}' A-2.json
+```
 
-:::details 閉じ引用符の直後で XGrammar が許すトークンを数える
+```json
+{
+  "finish_reason": "length",
+  "completion_tokens": 902,
+  "content": "{\n  \"query_type\": \"available_books\",\n  \"items\": [\n    {\n      \"title\": \"こころ\",\n      \"author\": \"夏目漱石\",\n      \"year\": 1914,\n      \"availability\": \"available\"\n    }\n  ],\n  \"total_count\": 1\n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  \n  "
+}
+```
 
-`response.json` の出力トークン ID を XGrammar に入れ直し、`message` の閉じ引用符の直後で許されるトークンを数えます。vllm-metal に同梱の Python には XGrammar と torch が入っているので、それで実行しました。次のコードを `count_allowed.py` に保存します。
+末尾には改行とスペースが並んでいます。空白を取り除くと、どこまで書けていたかがわかります。
+
+```bash
+jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' A-2.json
+```
+
+```text
+{
+  "query_type": "available_books",
+  "items": [
+    {
+      "title": "こころ",
+      "author": "夏目漱石",
+      "year": 1914,
+      "availability": "available"
+    }
+  ],
+  "total_count": 1
+```
+
+`total_count` の値に `1` を出力したあと、改行とスペースが続いています。`summary` と `note` はどちらも必須の項目ですが、出力の 902 トークンを使い切るまで、次の項目に進めませんでした。
+
+# JSON が閉じないまま空白が続く理由
+
+先ほどのレスポンスで、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
+
+先ほど紹介した XGrammar は Pythonプログラム から直接呼び出せます。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。モデルにもう一度回答を生成させる必要はありません。
+
+1. `request.json` の `response_format.json_schema.schema` と Gemma 4 のトークナイザーを使い、`GrammarCompiler` で JSON Schema を文法に変換します。
+2. レスポンスの `choices[0].message.content` から末尾の空白を取り除きます。JSON が閉じていない状態のまま、この文字列を [`GrammarMatcher.accept_string()`](https://xgrammar.mlc.ai/docs/latest/api/python/grammar_matcher.html#xgrammar.GrammarMatcher.accept_string) に渡し、数字の `1` を読み終えた位置まで文法の状態を進めます。
+3. `fill_next_token_bitmask()` で、次に選べるトークンを示すビットマスクを取得します。改行とスペース 2 個を末尾に加えた文字列でも同じ手順を繰り返し、空白を出力する前後で候補がどう変わるかを比べます。
+
+候補を数えるために、全トークンのスコアを 0 にした配列にマスクを適用しました。禁止されたトークンのスコアだけが `-inf` になるので、0 のまま残ったトークンを数えます。ここでわかるのは**文法上どのトークンを選べるか**までで、モデルが各トークンを選ぶ確率はわかりません。
+
+:::details 検証に使った Python コード（count_allowed.py）
+
+`"total_count": 1` のあとに空白が続いた応答を選び、`failed.json` として保存します。今回の例では `cp A-2.json failed.json` で用意できます。
 
 ```python
 import json
-import re
-import sys
 from pathlib import Path
 
 import torch
 import xgrammar as xgr
 from transformers import AutoConfig, AutoTokenizer
 
-model_dir = Path(sys.argv[1]).expanduser()  # /tmp/gemma-4-e4b-it-8bit
-request = json.loads(Path("request.json").read_text(encoding="utf-8"))
-response = json.loads(Path("response.json").read_text(encoding="utf-8"))
-schema = request["response_format"]["json_schema"]["schema"]
-# note を省略できる場合と比較するには次の行のコメントを外す
-# schema["required"] = ["message"]
-out_ids = response["choices"][0]["token_ids"]
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
-tok = AutoTokenizer.from_pretrained(model_dir)
-vocab_size = AutoConfig.from_pretrained(model_dir).get_text_config().vocab_size
-info = xgr.TokenizerInfo.from_huggingface(tok, vocab_size=vocab_size)
-compiled = xgr.GrammarCompiler(info).compile_json_schema(
-    json.dumps(schema), any_whitespace=True  # vLLM の既定と同じ
-)
+schema = load("request.json")["response_format"]["json_schema"]["schema"]
+prefix = load("failed.json")["choices"][0]["message"]["content"].rstrip()
+assert list(json.loads(prefix + "}"))[-1] == "total_count"
 
-# message の閉じ引用符まで出力した位置 k を探す
-closed = re.compile(r'\s*\{\s*"message"\s*:\s*"(?:[^"\\]|\\.)*"')
-k = next(i for i in range(1, len(out_ids) + 1)
-         if closed.fullmatch(tok.decode(out_ids[:i])))
-print("閉じ引用符までのトークン数:", k)
-
-matcher = xgr.GrammarMatcher(compiled)
-for t in out_ids[:k]:
-    assert matcher.accept_token(t)
-
-bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
-matcher.fill_next_token_bitmask(bitmask)
-logits = torch.zeros(1, info.vocab_size)
-xgr.apply_token_bitmask_inplace(logits, bitmask)
-allowed = (logits[0] != float("-inf")).nonzero().flatten().tolist()
-
+model = "/tmp/gemma-4-e4b-it-8bit"
+tok = AutoTokenizer.from_pretrained(model)
+size = AutoConfig.from_pretrained(model).get_text_config().vocab_size
+info = xgr.TokenizerInfo.from_huggingface(tok, vocab_size=size)
+compiler = xgr.GrammarCompiler(info)
 vocab = info.decoded_vocab
-def text(i):
-    return vocab[i].decode("utf-8", errors="replace")
 
-whitespace = [i for i in allowed if text(i) and text(i).strip() == ""]
-print("許可されたトークン数:", len(allowed))
-print("空白だけのトークン数:", len(whitespace))
-print("',' を許可:", any(text(i) == "," for i in allowed))
-print("'}' を許可:", any(text(i) == "}" for i in allowed))
-print("終了トークンを許可:", any(i in allowed for i in info.stop_token_ids))
+def inspect_next(prefix):
+    grammar = compiler.compile_json_schema(json.dumps(schema), any_whitespace=True)
+    matcher = xgr.GrammarMatcher(grammar)
+    assert matcher.accept_string(prefix)
+    mask = xgr.allocate_token_bitmask(1, size)
+    matcher.fill_next_token_bitmask(mask)
+    logits = torch.zeros(1, size)
+    xgr.apply_token_bitmask_inplace(logits, mask)
+    ids = (logits[0] != float("-inf")).nonzero().flatten().tolist()
+    tokens = [vocab[i] for i in ids]
+    print("候補", len(ids), "空白", sum(bool(t) and not t.strip() for t in tokens),
+          "カンマを含む", sum(b"," in t for t in tokens),
+          "カンマ単体", b"," in tokens, "閉じ括弧", b"}" in tokens,
+          "EOS", any(i in ids for i in info.stop_token_ids))
 
-# 残りの出力もすべて文法に沿っているか
-print("残りも受理:", all(matcher.accept_token(t) for t in out_ids[k:]))
-```
-
-```bash
-/opt/homebrew/opt/vllm-metal/libexec/bin/python3 count_allowed.py /tmp/gemma-4-e4b-it-8bit
+inspect_next(prefix)
+inspect_next(prefix + "\n  ")
 ```
 
 :::
+
+プログラムを実行した結果、次のことがわかりました。
+
+| 調べた位置                                    | 候補の総数 | 空白だけのトークン | `,`  | `}`  | 終了トークン（EOS） |
+| --------------------------------------------- | ---------: | -----------------: | ---- | ---- | ------------------- |
+| `1` の直後                                    |     122 個 |              97 個 | 許可 | 禁止 | 禁止                |
+| `1` のあとに改行とスペース 2 個を出力した直後 |     102 個 |              97 個 | 許可 | 禁止 | 禁止                |
+
+`1` の直後は、さらに数字を続けて `10` などの整数にすることもできます。改行を入れると数値はそこで確定します。残った 102 個の候補のうち、カンマを含むものは 5 個、空白だけのものは 97 個でした。
+
+ここで `}` を出すと、必須としている `summary` と `note` が足りません。次の項目に進むにはカンマが必要ですが、JSON では値とカンマの間に空白をいくつでも入れられます。**改行を選んだあとも、次の候補にまた改行が残ります。** そのため、空白を出し続けても文法には違反しません。
+
+vLLM の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L118-L120) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/renderers/params.py#L156-L161)には含まれません。
+
+蔵書検索の結果を見てみると、`items` には『こころ』が入り、`total_count` には `1` が入っています。これで「今借りられるものはありますか？」という質問には答えられています。一方、指示文には、このあとに `summary` と `note` も書く必要があるとは書かれていません。
+
+モデルはここで回答を終えようとしたものの、`}` を選べずに空白を出し続けたのかもしれません。マスクをかける前のスコアは記録していないため、モデルが実際にどのトークンを最も高く評価していたかはわかりません。
+
+# JSON の項目間の空白を禁止する
+
+[vLLM の Issue #40080](https://github.com/vllm-project/vllm/issues/40080#issuecomment-4400475008) には、Gemma 4 31B で `disable_any_whitespace` を `true` にすると繰り返しが解消したという報告があります。
+
+[`disable_any_whitespace` のデフォルト値は `false`](https://docs.vllm.ai/en/stable/api/vllm/config/structured_outputs/#vllm.config.structured_outputs.StructuredOutputsConfig.disable_any_whitespace) になっています。`true` にすると、JSON の整形に使う空白や改行を入れられなくなります。例えば、条件 A で空白が続いた `"total_count":1` の直後では、次の項目に進むカンマの前に改行を挟めなくなります。文字列の値に含まれる空白は引き続き使えます。
+
+起動コマンドに `--structured-outputs-config` を追加し、バックエンドに XGrammar を指定して vLLM を再起動します。
+
+```bash
+VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
+  --served-model-name gemma-4-e4b \
+  --host 127.0.0.1 \
+  --port 18297 \
+  --language-model-only \
+  --max-model-len 1024 \
+  --structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}'
+```
+
+起動が完了したら、条件 A と同じ `request.json` を 20 回送ります。
+
+```bash
+send_request() {
+  curl -fsS http://127.0.0.1:18297/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    --data-binary "@$1" -o "$2" \
+    -w '%{time_total}\n' > "${2%.json}.time"
+}
+
+for i in {1..20}; do
+  send_request request.json "B-$i.json"
+done
+
+jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
+```
+
+20 回のうち 17 回は正常に終了したものの、残りの 3 回は `length` で、生成が上限に達していました。条件Aと比較すると、かなり正常に終了しているケースが多いですが、それでもまだ失敗するケースがあります。
+
+```text
+     3 length
+    17 stop
+```
+
+::: 回答に失敗しているケース
+
+```json
+{
+  "id": "chatcmpl-b2da6faaa7907462",
+  "object": "chat.completion",
+  "created": 1797769683,
+  "model": "gemma-4-e4b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"query_type\":\", \",\"items\":[{\"title\":\", \",\"author\":\", \",\"year\":1914,\"availability\":\"available\"}],\"total_count\":1,\"summary\":\"はい、『こころ』は今お借りいただけます。あなたはどのような内容の本をお探しですか？もしよろしければ、他の作家やジャンルの本もお探ししますので、お気軽にお申し付けください。`} 蔵書検索の結果、夏目漱石の作品で現在貸し出し可能なのは**『こころ』**（1914年刊）です。こちらはいかがでしょうか？他に何かお探しの本はございますか？ いただいた情報から、他の条件（例：特定のテーマ、別の作家など）でお探しすることも可能です。} * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *",
+        "refusal": null,
+        "audio": null,
+        "function_call": null,
+        "reasoning": null
+      },
+      "logprobs": null,
+      "finish_reason": "length",
+      "stop_reason": null,
+      "token_ids": null,
+      "routed_experts": null,
+      "weight_versions": null
+    }
+  ],
+  "service_tier": null,
+  "system_fingerprint": "vllm-0.35.0-34648eef",
+  "usage": {
+    "prompt_tokens": 122,
+    "total_tokens": 1024,
+    "completion_tokens": 902,
+    "completion_tokens_details": null
+  },
+  "prompt_logprobs": null,
+  "prompt_token_ids": null,
+  "prompt_text": null,
+  "kv_transfer_params": null,
+  "ec_transfer_params": null,
+  "metrics": null
+}
+```
+
+## スキーマと出力順を指示文にも書く
+
+[vLLM の Structured Outputs のドキュメント](https://docs.vllm.ai/en/stable/features/structured_outputs/) には、プロンプトにも JSON Schema と各項目の埋め方を書くことが推奨されています。
+
+> While not strictly necessary, normally it's better to indicate in the prompt the JSON schema and how the fields should be populated. This can improve the results notably in most cases.
+> （厳密には必須ではありませんが、通常はプロンプトにJSONスキーマと、各フィールドにどのような値を入力すべきかを明記しておく方が良いでしょう。これにより、ほとんどの場合、結果が著しく向上します。）
+
+条件 C として、`response_format` と同じ JSON Schema をシステムプロンプトの末尾に追加し、`properties` に並んだ順に全項目を出力するように指示します。これで、`total_count` のあとに `summary` と `note` が必要なこともモデルに伝わります。
+
+条件 A と同じ設定にしてサーバーを起動し、`request.json` から `C.json` を作ります。
+
+```bash
+jq '.messages[0].content += (
+  "\n\nこのJSONスキーマに準拠した単一のJSONオブジェクトを返してください。「properties」に列挙されている順序で、すべてのプロパティを出力し、それ以外は何も出力しないでください。\n"
+  + (.response_format.json_schema.schema | tojson)
+)' request.json > C.json
+```
+
+:::details C.json の抜粋（システムプロンプトに追加したスキーマ）
+
+```jsonc
+{
+  "model": "gemma-4-e4b",
+  "messages": [
+    {
+      "role": "system",
+      "content": "あなたは図書館の蔵書検索アシスタントです。蔵書データをもとに、利用者の質問に答えてください。\n\nこのJSONスキーマに準拠した単一のJSONオブジェクトを返してください。「properties」に列挙されている順序で、すべてのプロパティを出力し、それ以外は何も出力しないでください。\n{\"type\":\"object\",\"properties\":{\"query_type\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"author\":{\"type\":\"string\"},\"year\":{\"type\":\"integer\"},\"availability\":{\"type\":\"string\",\"enum\":[\"available\",\"checked_out\",\"reserved\"]}},\"required\":[\"title\",\"author\",\"year\",\"availability\"],\"additionalProperties\":false}},\"total_count\":{\"type\":\"integer\"},\"summary\":{\"type\":\"string\"},\"note\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"query_type\",\"items\",\"total_count\",\"summary\",\"note\"],\"additionalProperties\":false}",
+    },
+    {
+      "role": "user",
+      "content": "蔵書データ:\n- 『こころ』夏目漱石、1914年、貸出可\n- 『坊っちゃん』夏目漱石、1906年、貸出中\n- 『三四郎』夏目漱石、1908年、予約あり\n\n質問: 夏目漱石の本で、今借りられるものはありますか？",
+    },
+  ],
+  "response_format": {
+    // 省略
+  },
+}
+```
+
+:::
+
+先ほどと同様にリクエストを 20 回送信して、`finish_reason` を集計します。
+
+```bash
+send_request() {
+  curl -fsS http://127.0.0.1:18297/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    --data-binary "@$1" -o "$2" \
+    -w '%{time_total}\n' > "${2%.json}.time"
+}
+
+for i in {1..20}; do
+  send_request C.json "C-$i.json"
+done
+
+jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
+```
+
+この方法では、全てのケースでレスポンスが返ってくることが確認できました。
+
+```text
+    20 stop
+```
+
+# 3つの条件の比較
+
+3 つの条件とも、同じ蔵書データと質問を使い、`response_format` にも同じ JSON Schema を指定します。試行回数は各 20 回、入力と出力を合わせた上限は 1,024 トークンです。
+
+| 条件 | 指示文にスキーマと出力順を追加 | `disable_any_whitespace` | 正常終了（`stop`） | 上限で打ち切り（`length`） |
+| ---- | ------------------------------ | ------------------------ | -----------------: | -------------------------: |
+| A    | なし                           | `false`（既定値）        |               3 回 |                      17 回 |
+| B    | なし                           | `true`                   |               17回 |                        3回 |
+| C    | あり                           | `false`（既定値）        |               20回 |                        0回 |
+
+条件 A のレスポンスでは、`total_count` のあとに必須の `summary` と `note` が残っており、XGrammar はここで `}` を禁止しますが、カンマの前に空白を何度でも入れられるため、次の項目に進まないまま上限に達することがありました。
+
+条件 B では、同じリクエストでサーバー側の設定を変えたときに、項目間の空白の繰り返しを防げるかを確認できます。
+
+条件 C では、
+
+# 補足資料
 
 ## 関連する Issue と PR
 
@@ -438,10 +515,3 @@ print("残りも受理:", all(matcher.accept_token(t) for t in out_ids[k:]))
 - [#44619 Limit whitespace in JSON schema FSM to prevent runaway whitespace](https://github.com/vllm-project/vllm/pull/44619)（PR）
 - [#62723 Pass Cohere v2 response_format to the prompt renderer](https://github.com/vllm-project/vllm/pull/62723)（PR）
 - [#67820 Render response_format in the DeepSeek V4/V4.1 prompt like the reference encoder](https://github.com/vllm-project/vllm/pull/67820)（PR）
-- [vLLM のドキュメント：Structured Outputs](https://docs.vllm.ai/en/v0.34.0/features/structured_outputs/)（スキーマをプロンプトにも示す Tip）
-
-# まとめ
-
-構造化出力の応答に時間がかかるときは、まず `finish_reason` と出力の末尾を一緒に確認してみてください。`length` で終わり、改行とスペースばかりが並んでいたら、空白を取り除くとどの項目まで書けていたかがわかります。
-
-今回の Gemma 4 E4B では、`response_format` に渡したスキーマを指示文にも書き、すべての項目を順番に出力するように伝えると、途中で止まっていた挨拶が完成しました。`max_tokens` で出力量に上限を設けておくと、繰り返しが起きたときの待ち時間も抑えられます。
