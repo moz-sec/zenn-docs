@@ -320,7 +320,7 @@ XGrammar は Python から直接呼び出せます。今回は、保存してお
 2. レスポンスの `choices[0].message.content` から末尾の空白を取り除きます。JSON が閉じていない状態のまま、この文字列を [`GrammarMatcher.accept_string()`](https://xgrammar.mlc.ai/docs/latest/api/python/grammar_matcher.html#xgrammar.GrammarMatcher.accept_string) に渡し、数字の `1` を読み終えた位置まで文法の状態を進めます。
 3. `fill_next_token_bitmask()` で、次に選べるトークンを示すビットマスクを取得します。改行とスペース 2 個を末尾に加えた文字列でも同じ手順を繰り返し、空白を出力する前後で候補がどう変わるかを比べます。
 
-候補を数えるために、全トークンのスコアを 0 にした配列にマスクを適用しました。禁止されたトークンのスコアだけが `-inf` になるので、0 のまま残ったトークンを数えます。ここでわかるのは**文法上どのトークンを選べるか**までで、モデルが各トークンを選ぶ確率はわかりません。
+全トークンのスコアを 0 にした配列にマスクを適用しました。禁止されたトークンのスコアだけが `-inf` になるので、0 のまま残ったトークンが次に選べる候補です。ここでわかるのは**文法上どのトークンを選べるか**までで、モデルが各トークンを選ぶ確率はわかりません。
 
 :::details 検証に使った Python コード（count_allowed.py）
 
@@ -397,14 +397,12 @@ flowchart LR
 
 実際に、改行の前後で XGrammar が許可したトークンを比べてみます。
 
-| 調べた位置                                    | 候補の総数 | 空白だけのトークン | 改行単体（`\n`） | `,`  | `}`  | 終了トークン（EOS） |
-| --------------------------------------------- | ---------: | -----------------: | ---------------- | ---- | ---- | ------------------- |
-| `1` の直後                                    |     122 個 |              97 個 | **許可**         | 許可 | 禁止 | 禁止                |
-| `1` のあとに改行とスペース 2 個を出力した直後 |     102 個 |              97 個 | **許可**         | 許可 | 禁止 | 禁止                |
+| 調べた位置                                        | 改行（`\n`） | 半角スペース 2 個 | `,`  | `}`  | 終了トークン（EOS） |
+| ------------------------------------------------- | ------------ | ----------------- | ---- | ---- | ------------------- |
+| `1` の直後                                        | 許可         | 許可              | 許可 | 禁止 | 禁止                |
+| `1` のあとに改行と半角スペース 2 個を出力した直後 | **許可**     | **許可**          | 許可 | 禁止 | 禁止                |
 
-改行とスペース 2 個を出力したあとの候補は、カンマを含むトークンが 5 個、空白だけのトークンが 97 個でした。この 97 個の中に、改行 1 個だけのトークンと、半角スペース 2 個だけのトークンがどちらも含まれていました。
-
-ただし、空白が選ばれる確率が 97/102 という意味ではありません。どの候補が選ばれやすいかは、モデルが各トークンに付けたスコアにもよります。
+改行とスペースを出力したあとも、引き続き改行とスペースが許可されています。つまり、モデルがカンマを選ぶまで、何度でも改行やスペースを出力できます。
 
 ## モデルは JSON Schema を認識していないのか
 
@@ -694,14 +692,24 @@ root_agent = Agent(
 
 一方、vLLM では、`response_format` のスキーマは XGrammar が次のトークンを制限するために使われ、モデルが読むプロンプトには自動で追加されませんでした。条件 C でスキーマと出力順をプロンプトにも書くと 20 回すべてで正常に終了したことから、この違いが冒頭の現象にも関係していたと推察しています。
 
-# 補足資料
+# 補足：ほかのモデルではどう対処しているのか
 
-## 関連する Issue と PR
+## Qwen3.5 での報告を受けて、連続する空白に上限を設ける案
 
-同じような症状は vLLM の Issue でも報告されています。この問題は今回の環境だけのものではありません。
+今回の条件 B では、JSON の項目間に空白を入れられないようにしました。では、整形に必要な改行やスペースは許しつつ、空白が延々と続くのを防ぐことはできないのでしょうか。
 
-- [#38696 qwen3.5 when enable response_format json_schema outputs garbled spaces](https://github.com/vllm-project/vllm/issues/38696)
-- [#42110 gemma4 prompts with embedded json requirements AND response_format.json_schema cause timeouts](https://github.com/vllm-project/vllm/issues/42110)
-- [#44619 Limit whitespace in JSON schema FSM to prevent runaway whitespace](https://github.com/vllm-project/vllm/pull/44619)（PR）
-- [#62723 Pass Cohere v2 response_format to the prompt renderer](https://github.com/vllm-project/vllm/pull/62723)（PR）
-- [#67820 Render response_format in the DeepSeek V4/V4.1 prompt like the reference encoder](https://github.com/vllm-project/vllm/pull/67820)（PR）
+vLLM では、[Qwen3.5-9B で `response_format` に JSON Schema を指定すると、大量の空白が出力されるという報告](https://github.com/vllm-project/vllm/issues/38696)がありました。これを受けて、[vLLM の PR #44619](https://github.com/vllm-project/vllm/pull/44619) では、XGrammar に `max_whitespace_cnt` を渡し、JSON の項目間などで連続できる空白文字の数に上限を設ける変更が提案されています。
+
+この案でのデフォルト値は 8 です。今回の蔵書検索で考えると、`"total_count": 1` のあとに改行とスペース 2 個を入れることはできますが、空白が 8 文字に達すると、それ以上空白を続けることはできません。次の項目に進むにはカンマが必要になります。これは Qwen 専用の変更ではなく、vLLM の XGrammar バックエンドに対する提案です。執筆時点ではまだマージされていません。
+
+実際に、[NeuroRouters の Qwen3 での検証記事](https://neurorouters.com/blog/fixing-xgrammar-qwen3-json-loops-edge-429)では、空白をすべて禁止すると、本来は要素が入るはずの配列が空になるなどの問題が起きたそうです。そこで、vLLM のコードを変更し、`max_whitespace_cnt=5` を指定して検証しています。
+
+ただし、この上限が効くのは JSON の整形に使う空白です。今回の条件 B で見られたような、`summary` の文字列の中で `*` と空白を繰り返すケースは対象外です。
+
+## Cohere と DeepSeek では vLLM 側でスキーマをプロンプトに含める案もある
+
+条件 C ではクライアント側でスキーマを指示文に追加しましたが、vLLM 側でモデルに合わせてプロンプトを組み立てる際に、`response_format` を反映する提案もあります。
+
+[Cohere 向けの PR #62723](https://github.com/vllm-project/vllm/pull/62723) では、`/cohere/v2/chat` で受け取った `response_format` を、プロンプトを組み立てる処理に渡す変更が提案されています。背景には、出力は JSON に制約されていても、モデルが読むプロンプトは通常のリクエストと同じになっているという問題があります。
+
+[DeepSeek V4 / V4.1 向けの PR #67820](https://github.com/vllm-project/vllm/pull/67820) では、モデルに同梱されている参照実装に合わせて、`response_format` の内容をシステムメッセージに含める変更が提案されています。どちらも執筆時点ではまだマージされていません。
