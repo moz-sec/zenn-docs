@@ -1,0 +1,69 @@
+{
+  "model": "gemma-4-e4b",
+  "messages": [
+    {
+      "role": "system",
+      "content": "あなたは図書館の蔵書検索アシスタントです。蔵書データをもとに、利用者の質問に答えてください。"
+    },
+    {
+      "role": "user",
+      "content": "蔵書データ:\n- 『こころ』夏目漱石、1914年、貸出可\n- 『坊っちゃん』夏目漱石、1906年、貸出中\n- 『三四郎』夏目漱石、1908年、予約あり\n\n質問: 夏目漱石の本で、今借りられるものはありますか？"
+    }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "SearchResult",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "query_type": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "year": {
+                  "type": "integer"
+                },
+                "availability": {
+                  "type": "string",
+                  "enum": ["available", "checked_out", "reserved"]
+                }
+              },
+              "required": ["title", "author", "year", "availability"],
+              "additionalProperties": false
+            }
+          },
+          "total_count": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": ["query_type", "items", "total_count", "summary", "note"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

@@ -1,0 +1,3 @@
+[tool.uv.workspace]
+members = ["vllm-structured-output-never-end"]
+exclude = ["vllm-structured-output-never-end/greeting-agent"]

@@ -1,6 +1,23 @@
 # vLLM の構造化出力の検証
 
-記事の [curl による再現手順](./curl/README.md) と [実測データ](./curl/results.jsonl) は curl ディレクトリにあります。以下は ADK 経由の検証記録です。
+記事の [curl による再現手順](./curl/README.md) と [実測データ](./curl/results.jsonl) は curl ディレクトリにあります。
+
+## XGrammar で次に選べるトークンを数える
+
+`verification` の uv ワークスペースで Python 3.12 を使います。記事の手順で Gemma 4 の設定とトークナイザーを `/tmp/gemma-4-e4b-it-8bit` に用意してください。モデルの重みや vLLM サーバーは不要です。
+
+リポジトリのルートから実行します。
+
+```bash
+cd verification/vllm-structured-output-never-end
+uv run count_allowed.py
+```
+
+記事と同じ `count_allowed.py` が、同じディレクトリの `request.json` と `failed.json` を読み込みます。`failed.json` は記事の応答から検証に必要な `choices[0].message.content` だけを収めた例です。手元の応答を使う場合は、`total_count` の数値のあとに空白が続いたレスポンスを `failed.json` として保存してください。
+
+候補は数値の直後で 122 個、改行とスペース 2 個を加えた直後で 102 個です。どちらも空白だけの候補は 97 個です。
+
+## ADK 経由の検証記録
 
 記事「vllm-structured-output-never-end」のための検証用ディレクトリです。
 
