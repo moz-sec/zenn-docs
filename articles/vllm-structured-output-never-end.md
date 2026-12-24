@@ -73,16 +73,7 @@ vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schem
 
 GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
 
-モデルには Gemma 4 E4B を 8 bit に量子化した MLX 版を使いました。起動時に `--max-model-len 1024` を指定し、入力と出力を合わせた上限を 1,024 トークンにしています。リクエストでは temperature と seed を指定していないので、同じ手順でも件数は変わることがあります。
-
-検証に使ったバージョンは次のとおりです。
-
-| ソフトウェア | バージョン | 用途                                                |
-| ------------ | ---------- | --------------------------------------------------- |
-| vLLM         | 0.35.0     | モデルのホスト                                      |
-| XGrammar     | 0.2.9      | 許可されるトークンの確認（Python から直接呼び出し） |
-| ADK          | 2.15.1     | エージェントの実装                                  |
-| LiteLLM      | 1.109.5    | ADK から vLLM への接続                              |
+vLLM 0.35.0 で、Gemma 4 E4B を 8 bit に量子化した MLX 版を起動しました。起動時に `--max-model-len 1024` を指定し、入力と出力を合わせた上限を 1,024 トークンにしています。
 
 :::details モデルのダウンロードと vLLM の起動・動作確認
 
@@ -325,7 +316,7 @@ vLLM では、制約付きデコーディングのバックエンドとして [X
 
 先ほどの `\n` が続いていたレスポンスでは、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
 
-XGrammar は Python から直接呼び出せます。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。
+XGrammar 0.2.9 を Python から直接呼び出します。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。
 
 1. `request.json` の `response_format.json_schema.schema` と Gemma 4 のトークナイザーを使い、`GrammarCompiler` で JSON Schema を文法に変換します。
 2. レスポンスの `choices[0].message.content` から末尾の空白を取り除きます。JSON が閉じていない状態のまま、この文字列を [`GrammarMatcher.accept_string()`](https://xgrammar.mlc.ai/docs/latest/api/python/grammar_matcher.html#xgrammar.GrammarMatcher.accept_string) に渡し、数字の `1` を読み終えた位置まで文法の状態を進めます。
@@ -590,7 +581,7 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 
 ## ADK でスキーマをプロンプトに含めるには
 
-冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK の `LiteLlm` を使って、手元の vLLM に接続します。
+冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK 2.15.1 で LiteLlm 1.109.5 を使って、手元の vLLM に接続します。
 
 :::message
 この方法は、vLLM のようにスキーマがプロンプトに自動で追加されない接続先で使ってください。Gemini では、スキーマをプロンプトに重ねて書くと出力の品質が下がる可能性があります（[後述](#gemini-と-vllm-でのスキーマの扱いの違い)）。
