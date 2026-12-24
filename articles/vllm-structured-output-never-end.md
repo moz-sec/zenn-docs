@@ -1,5 +1,5 @@
 ---
-title: "vLLM の構造化出力で JSON が閉じずに空白が続く理由"
+title: "vLLM の構造化出力で JSON が閉じずに空白が続く原因と対策"
 emoji: "🦅"
 type: "tech" # tech: 技術記事 / idea: アイデア
 topics: [vllm, jsonschema, llm, adk, xgrammar]
@@ -9,7 +9,7 @@ published: false
 # ADK で `output_schema` を指定するとレスポンスが返らない
 
 Google の [Agent Development Kit（ADK）](https://adk.dev/) でAIエージェントを開発していたときのことです。
-Gemini を使っていたときは問題なく JSON が返ってきたのに、Agent Platform にデプロイした vLLM コンテナでホストしているモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこないことがありました。
+Gemini を使っていたときは問題なく JSON が返ってきたのに、Agent Platform にデプロイした vLLM コンテナでホストしているモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこず、フロントエンドでエラーになることがありました。
 プロンプトにも、出力に指定したスキーマにも同じものを指定しています。
 
 ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと使うことができます。
@@ -284,6 +284,8 @@ jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' A-2.json
 ```
 
 `total_count` の値に `1` を出力したあと、改行とスペースが続いています。`summary` と `note` はどちらも必須の項目ですが、出力の 902 トークンを使い切るまで、次の項目に進めませんでした。
+
+今回は上限を 1,024 トークンにしたので、途中で打ち切られた JSON が 60 秒ほどで返ってきました。一方、冒頭の環境では `--max-model-len` を指定していませんでした。この場合、[vLLM はモデルの設定からコンテキスト長を決めます](https://docs.vllm.ai/en/stable/configuration/engine_args/#-max-model-len)。その上限が 1,024 トークンよりはるかに大きいと、空白の生成も長く続くので、打ち切られた JSON が返ってくる前にフロントエンドでエラーになったと考えられます。
 
 # vLLM の構造化出力の仕組み
 
