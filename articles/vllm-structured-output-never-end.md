@@ -3,7 +3,7 @@ title: "vLLM の構造化出力で JSON が閉じずに空白が続く原因と�
 emoji: "🦅"
 type: "tech" # tech: 技術記事 / idea: アイデア
 topics: [vllm, jsonschema, llm, adk, xgrammar]
-published: false
+published: true
 ---
 
 # ADK で `output_schema` を指定するとレスポンスが返らない
