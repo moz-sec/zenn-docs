@@ -60,9 +60,7 @@ JSON Schema は、JSON の構造や値が満たすべき条件を記述するた
 }
 ```
 
-ここで区別したいのが、**キーを省略できるかどうか**と、**値に `null` を指定できるかどうか**です。`note` の値には `null` を指定できますが、`required` に `note` が含まれているので、`{"message": "こんにちは！"}` だけではこのスキーマを満たしません。
-
-vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schema` を指定し、回答の形式を JSON Schema で定義できます。
+ここで区別したいのが、**キーを省略できるかどうか** と **値に `null` を指定できるかどうか** です。`note` の値には `null` を指定できますが、`required` に `note` が含まれているので、`{"message": "こんにちは！"}` だけではこのスキーマを満たしません。
 
 # curl で問題を再現する
 
@@ -144,6 +142,8 @@ curl -fsS http://127.0.0.1:18297/v1/chat/completions \
 まずは `response_format` だけにスキーマを指定します。システムプロンプトでは蔵書データをもとに質問に答えるように指示し、出力する項目については触れません。これを `request.json` に保存しておきます。
 
 :::details request.json の全文
+
+vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schema` を指定し、回答の形式を JSON Schema で定義できます。
 
 ```json
 {
@@ -236,8 +236,6 @@ done
 jq -r '.choices[0].finish_reason' A-*.json | sort | uniq -c
 ```
 
-## レスポンスの中身を確認する
-
 20 回のうち 3 回は最後まで生成できたものの、残りの 17 回は `length` で、出力が上限に達していました。
 
 ```text
@@ -284,7 +282,7 @@ jq -r '.choices[0].message.content | sub("[[:space:]]+$"; "")' A-2.json
 
 `total_count` の値に `1` を出力したあと、改行とスペースが続いています。`summary` と `note` はどちらも必須の項目ですが、出力の 902 トークンを使い切るまで、次の項目に進めませんでした。
 
-今回は上限を 1,024 トークンにしたので、途中で打ち切られた JSON が 60 秒ほどで返ってきました。一方、冒頭の環境では `--max-model-len` を指定していませんでした。この場合、[vLLM はモデルの設定からコンテキスト長を決めます](https://docs.vllm.ai/en/stable/configuration/engine_args/#-max-model-len)。その上限が 1,024 トークンよりはるかに大きいと、空白の生成も長く続くので、打ち切られた JSON が返ってくる前にフロントエンドでエラーになったと考えられます。
+今回は上限を 1,024 トークンにしたので、途中で打ち切られた JSON が 60 秒ほどで返ってきました。一方、冒頭の環境では `--max-model-len` を指定していませんでした。この場合、[vLLM はモデルの設定からコンテキスト長を決めます](https://docs.vllm.ai/en/stable/configuration/engine_args/#-max-model-len)。その上限が 1,024 トークンよりはるかに大きいと、空白の生成も長く続くので、打ち切られた JSON が返ってくる前にフロントエンドでタイムアウトエラーになったと考えられます。
 
 # vLLM の構造化出力の仕組み
 
@@ -409,7 +407,7 @@ flowchart LR
 
 ## モデルは JSON Schema を認識していないのか
 
-vLLM の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`ChatParams` の `response_format`](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.response_format) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.get_apply_chat_template_kwargs)には含まれません。
+vLLM の汎用の Hugging Face レンダラーでは、API の `response_format` に渡したスキーマは XGrammar が参照します。一方、モデルが読むプロンプトには自動で追加されません。[`response_format`](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.response_format) は、API の情報を必要とするレンダラーのためのもので、[チャットテンプレートに渡す引数](https://docs.vllm.ai/en/stable/api/vllm/renderers/params/#vllm.renderers.params.ChatParams.get_apply_chat_template_kwargs)には含まれません。
 
 蔵書検索の結果を見てみると、`items` には『こころ』が入り、`total_count` には `1` が入っています。これで「今借りられるものはありますか？」という質問には答えられています。一方、指示文には、このあとに `summary` と `note` も書く必要があるとは書かれていません。
 
@@ -680,7 +678,7 @@ vLLM の構造化出力で JSON が閉じずに空白が続いていたのは、
 
 vLLM でホストしたモデルで構造化出力を使うときは、**`response_format`（`output_schema`）で出力を制約するだけでなく、プロンプトにも JSON Schema や出力順を明記しておく**のが良さそうです。特に、Gemini などのクラウド API から vLLM 上のモデルへ切り替えたときにレスポンスが返らなくなった場合は、まず `finish_reason` とプロンプトにスキーマが含まれているかを確認してみてください。
 
-# 補足：ほかのモデルでの報告と vLLM への提案
+# 補足：ほかのモデルでの事例
 
 今回の現象は Gemma 4 に限ったものではなく、ほかのモデルでも同様の報告が上がっています。vLLM リポジトリでも、本編で試した「空白を制限するアプローチ（条件 B）」と「スキーマをプロンプトに含めるアプローチ（条件 C）」のそれぞれについて、サーバー側で対処する提案が進められています。
 
