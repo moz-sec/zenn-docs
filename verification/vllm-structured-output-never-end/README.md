@@ -17,6 +17,29 @@ uv run count_allowed.py
 
 候補は数値の直後で 122 個、改行とスペース 2 個を加えた直後で 102 個です。どちらも空白だけの候補は 97 個です。
 
+## ADK でスキーマをプロンプトに含める
+
+[記事](../../articles/vllm-structured-output-never-end.md)の条件 C と同じく、`--structured-outputs-config` を指定せずに vLLM を起動します。モデル名は `gemma-4-e4b`、接続先は `http://127.0.0.1:18297/v1` です。
+
+```bash
+cd verification/vllm-structured-output-never-end/greeting-agent
+uv run --locked check_greeting.py
+```
+
+[検証スクリプト](./greeting-agent/check_greeting.py) は、[instruction に直接書く例](./greeting-agent/schema_direct.py)と [before_model_callback で追加する例](./greeting-agent/schema_callback.py) に、それぞれ新しいセッションで「こんにちは！」と送ります。HTTP リクエストの本文と ADK の応答を表示し、次の点を確認します。
+
+- システムプロンプトに `Greeting.model_json_schema()` の内容が含まれる。
+- `response_format` が `json_schema` で、`strict: true` と `additionalProperties: false` が設定されている。
+- 終了理由が `STOP` で、応答が送信したスキーマと `Greeting` の両方を満たし、キーが `message`、`note` の順に並ぶ。
+
+vLLM 0.35.0、ADK 2.15.1、LiteLLM 1.109.5 で各 1 回試したところ、両方とも次の結果になりました（整形済み）。既存のサーバーと共存させるため、検証時はポートだけを 18298 に変更しました。
+
+```json
+{"message": "こんにちは！", "note": null}
+```
+
+空白制限を有効にした条件 B のサーバーでも両方とも検証を通りましたが、`message` の先頭に余分なカンマが付きました。挨拶の文面は自動判定の対象外です。
+
 ## ADK 経由の検証記録
 
 記事「vllm-structured-output-never-end」のための検証用ディレクトリです。

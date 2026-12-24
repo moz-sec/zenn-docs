@@ -429,7 +429,7 @@ vLLM の汎用の Hugging Face レンダラーでは、API の `response_format`
 
 [`disable_any_whitespace` のデフォルト値は `false`](https://docs.vllm.ai/en/stable/api/vllm/config/structured_outputs/#vllm.config.structured_outputs.StructuredOutputsConfig.disable_any_whitespace) になっています。`true` にすると、JSON の整形に使う空白や改行を入れられなくなります。例えば、条件 A で空白が続いた `"total_count":1` の直後では、次の項目に進むカンマの前に改行を挟めなくなります。文字列の値に含まれる空白は引き続き使えます。
 
-起動コマンドに `--structured-outputs-config` を追加し、バックエンドに XGrammar を指定して vLLM を再起動します。
+vLLM 0.35.0 で `disable_any_whitespace` を有効にするには、`backend` に `xgrammar` または `guidance` を明示する必要があります。`backend` を省略するとデフォルトの `auto` が使われ、起動時の設定チェックでエラーになります。そこで、今回は起動コマンドに `--structured-outputs-config` を追加し、バックエンドに XGrammar を指定して vLLM を再起動します。
 
 ```bash
 VLLM_METAL_BACKEND=mlx vllm serve /tmp/gemma-4-e4b-it-8bit \
