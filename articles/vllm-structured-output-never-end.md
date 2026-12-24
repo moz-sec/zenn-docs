@@ -10,9 +10,9 @@ published: false
 
 Google の [Agent Development Kit（ADK）](https://adk.dev/) でAIエージェントを開発していたときのことです。
 Gemini を使っていたときは問題なく JSON が返ってきたのに、Agent Platform にデプロイした vLLM コンテナでホストしているモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこず、フロントエンドでエラーになることがありました。
-プロンプトにも、出力に指定したスキーマにも同じものを指定しています。
+プロンプトと `output_schema` は、Gemini を使っていたときから変えていません。
 
-ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと使うことができます。
+ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと、構造化出力を使えます。
 [ADK のサンプルコード](https://github.com/google/adk-python#quick-start)をもとに、`Greeting` の型を指定して、構造化出力した例が以下になります。
 
 ```python
@@ -33,7 +33,7 @@ root_agent = Agent(
 
 そこで、vLLM に直接リクエストを送って、何が起きているのかを調べてみました。
 
-# Structured Outputs
+# 構造化出力（Structured Outputs）
 
 冒頭の `output_schema` は、エージェントがどんな形で回答を返すかを指定するための引数です。このようなあらかじめ指定した形式に沿って回答を生成する機能を **構造化出力（Structured Outputs）** と呼びます。2024 年 8 月に [OpenAI が Structured Outputs を導入](https://openai.com/ja-JP/index/introducing-structured-outputs-in-the-api/)し、その後ほかの LLM の API や vLLM などの推論サーバーも対応しました。
 
@@ -73,7 +73,16 @@ vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schem
 
 GPU を割り当てた Cloud Run や NVIDIA GPU を搭載した Linux 環境では、[vLLM コンテナ](https://docs.vllm.ai/en/stable/deployment/docker/)を使えますが、今回は手元の Apple Silicon Mac で検証するため、[vLLM Metal](https://docs.vllm.ai/projects/vllm-metal/en/latest/) を使いました。
 
-モデルには Gemma 4 E4B を 8 bit に量子化した MLX 版を使いました。起動時に `--max-model-len 1024` を指定し、入力と出力を合わせた上限を 1,024 トークンにしています。
+モデルには Gemma 4 E4B を 8 bit に量子化した MLX 版を使いました。起動時に `--max-model-len 1024` を指定し、入力と出力を合わせた上限を 1,024 トークンにしています。リクエストでは temperature と seed を指定していないので、同じ手順でも件数は変わることがあります。
+
+検証に使ったバージョンは次のとおりです。
+
+| ソフトウェア | バージョン | 用途                                                |
+| ------------ | ---------- | --------------------------------------------------- |
+| vLLM         | 0.35.0     | モデルのホスト                                      |
+| XGrammar     | 0.2.9      | 許可されるトークンの確認（Python から直接呼び出し） |
+| ADK          | 2.15.1     | エージェントの実装                                  |
+| LiteLLM      | 1.109.5    | ADK から vLLM への接続                              |
 
 :::details モデルのダウンロードと vLLM の起動・動作確認
 
@@ -239,7 +248,7 @@ jq -r '.choices[0].finish_reason' A-*.json | sort | uniq -c
 
 ## レスポンスの中身を確認する
 
-20 回のうち 3 回は正常に終了したものの、残りの 17 回は `length` で、出力が上限に達していました。
+20 回のうち 3 回は最後まで生成できたものの、残りの 17 回は `length` で、出力が上限に達していました。
 
 ```text
     17 length
@@ -306,7 +315,7 @@ LLM は、入力とそこまでに生成した文章をもとに、次のトー�
 vLLM では、制約付きデコーディングのバックエンドとして [XGrammar](https://xgrammar.mlc.ai/docs/latest/using_xgrammar/engine_integration.html)、[Guidance](https://github.com/guidance-ai/guidance)、[Outlines](https://github.com/dottxt-ai/outlines) を利用できます。[デフォルト値は `auto`](https://docs.vllm.ai/en/stable/api/vllm/config/structured_outputs/#vllm.config.structured_outputs.StructuredOutputsConfig.backend) になっており、今回のように JSON Schema を指定すると、vLLM はまず XGrammar で処理できるかを確認します。対応できない場合は、スキーマの内容やトークナイザーに応じて Guidance や Outlines での処理を試みます。
 
 ここでは XGrammar を使う場合に、リクエストの `messages` と `response_format` がそれぞれどのように使われるかを見ていきます。`messages` はチャットテンプレートで整形され、モデルの入力になります。一方、XGrammar は `response_format` に指定した JSON Schema を文法に変換し、そこまでに生成されたトークンの列に続けられる候補を判定します。vLLM が次のトークンを 1 つ選ぶと、XGrammar はそのトークンを受け取って文法の状態を更新します。
-message と response_format では使われる箇所が異なるため、**スキーマを使ってトークンの候補を絞っても、スキーマの内容がモデルの読む指示文に含まれるとは限りません**。
+`messages` と `response_format` では使われる箇所が異なるため、**スキーマを使ってトークンの候補を絞っても、スキーマの内容がモデルの読む指示文に含まれるとは限りません**。
 
 ![vLLMの構造化出力フローチャート](/images/vllm-structured-output-never-end/2_vllm_structured_output_flowchart.png)
 
@@ -314,7 +323,7 @@ message と response_format では使われる箇所が異なるため、**ス�
 
 ## XGrammar が許可しているトークンを調べる
 
-先ほどの `\n` が返り続けてきたレスポンスでは、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
+先ほどの `\n` が続いていたレスポンスでは、`"total_count": 1` のあとに XGrammar はどのトークンを許していたのでしょうか。
 
 XGrammar は Python から直接呼び出せます。今回は、保存しておいたリクエストとレスポンスを使って、生成途中の文法の状態を再現しました。
 
@@ -449,14 +458,14 @@ done
 jq -r '.choices[0].finish_reason' B-*.json | sort | uniq -c
 ```
 
-20 回のうち 17 回は正常に終了したものの、残りの 3 回は `length` で、生成が上限に達していました。
+20 回のうち 17 回は最後まで生成してレスポンスを返したものの、残りの 3 回は `length` で、生成が上限に達していました。
 
 ```text
      3 length
     17 stop
 ```
 
-上限に達したレスポンスのを確認すると、今度は **`summary` の文字列の中で `*` と空白が繰り返されていました** 。文字列の中ではどちらも使えるため、`disable_any_whitespace` を有効にしても、この繰り返しは防げません。
+上限に達したレスポンスを確認すると、今度は **`summary` の文字列の中で `*` と空白が繰り返されていました** 。文字列の中ではどちらも使えるため、`disable_any_whitespace` を有効にしても、この繰り返しは防げません。
 
 :::details 条件 B で生成が打ち切られたレスポンスの例
 
@@ -583,6 +592,10 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 
 冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK の `LiteLlm` を使って、手元の vLLM に接続します。
 
+:::message
+この方法は、vLLM のようにスキーマがプロンプトに自動で追加されない接続先で使ってください。Gemini では、スキーマをプロンプトに重ねて書くと出力の品質が下がる可能性があります（[後述](#gemini-と-vllm-でのスキーマの扱いの違い)）。
+:::
+
 `note` にはデフォルト値を設定していないので、Pydantic が生成するスキーマでも `required` に含まれます。
 
 ### `instruction` に直接書く
@@ -623,7 +636,7 @@ root_agent = Agent(
 
 ### `before_model_callback` で追加する
 
-複数のエージェントで同じ処理を使いたい場合は、[ADK の `before_model_callback`](https://adk.dev/callbacks/types-of-callbacks/) でモデルを呼び出す直前にスキーマを追加できます。先ほどの `model` と `Greeting` を使い、`root_agent` の定義を次のように置き換えます。`output_schema` に指定したクラスは `llm_request.config.response_schema` から取得できるので、ここででスキーマに変換します。
+複数のエージェントで同じ処理を使いたい場合は、[ADK の `before_model_callback`](https://adk.dev/callbacks/types-of-callbacks/) でモデルを呼び出す直前にスキーマを追加できます。先ほどの `model` と `Greeting` を使い、`root_agent` の定義を次のように置き換えます。`output_schema` に指定したクラスは `llm_request.config.response_schema` から取得できるので、ここでスキーマに変換します。
 
 ```python
 def add_schema_instruction(callback_context, llm_request):
@@ -647,7 +660,7 @@ root_agent = Agent(
 )
 ```
 
-どちらも `output_schema` はそのまま指定します。これで、`response_format` による制約を維持しながら、モデルにも必須項目と出力順を伝えられます。
+どちらも `output_schema` はそのまま指定します。これで、`response_format` による制約を維持しながら、モデルにも必須項目と出力順を伝えられます。`before_model_callback` を共通の処理にする場合も、設定するのは vLLM に接続するエージェントだけにします。
 
 # Gemini と vLLM でのスキーマの扱いの違い
 
@@ -655,7 +668,7 @@ root_agent = Agent(
 
 [Google Cloud の構造化出力のドキュメント](https://docs.cloud.google.com/gemini/platform/models/capabilities/control-generated-output)には、Gemini は回答を生成するときに、スキーマに指定された項目名と説明を使うと書かれています。スキーマのサイズも入力トークンの上限に算入されるそうです。さらに、スキーマは `responseSchema` にだけ指定し、プロンプトに重ねて書くと出力の品質が下がる可能性があると説明されています。
 
-一方、vLLM では、`response_format` のスキーマは XGrammar が次のトークンを制限するために使い、モデルが読むプロンプトには自動で追加されませんでした。プロンプトにもスキーマと出力順を書いた条件 C ではすべて正常に終了したことから、この違いが冒頭の現象にも関係していたと推察しています。
+一方、vLLM では、`response_format` のスキーマは XGrammar が次のトークンを制限するために使い、モデルが読むプロンプトには自動で追加されませんでした。プロンプトにもスキーマと出力順を書いた条件 C ではすべて最後まで生成できたことから、この違いが冒頭の現象にも関係していたと推察しています。
 
 # まとめ
 
@@ -663,13 +676,13 @@ vLLM の構造化出力で JSON が閉じずに空白が続いていたのは、
 
 必須項目が残っているため `}` や終了トークンは XGrammar によって禁止される一方、改行やスペースは許可され続けます。その結果、JSON を閉じられないまま、次の項目にも進まず、上限トークンまで空白を出力し続けていました。
 
-今回の 3 条件（各 20 回）の検証結果は次のとおりです。
+今回の 3 条件（各 20 回）の検証結果は次のとおりです。`finish_reason` を集計したもので、回答内容の正しさは含みません。
 
-| 条件 | 設定・工夫                                   | 正常終了 (`stop`) | 上限到達 (`length`) | 備考                                                     |
-| :--- | :------------------------------------------- | :---------------: | :-----------------: | :------------------------------------------------------- |
-| A    | `response_format` のみ指定（デフォルト）     |       3 回        |        17 回        | 必須項目の手前で改行と空白がループ                       |
-| B    | `disable_any_whitespace: true` を追加        |       17 回       |        3 回         | 空白ループは減るが、文字列内で別パターンの繰り返しが発生 |
-| C    | システムプロンプトにもスキーマと出力順を明記 |       20 回       |        0 回         | すべて正常に終了                                         |
+| 条件 | 設定・工夫                                   | 生成完了 (`stop`) | 上限到達 (`length`) | 備考                                                       |
+| :--- | :------------------------------------------- | :---------------: | :-----------------: | :--------------------------------------------------------- |
+| A    | `response_format` のみ指定（デフォルト）     |       3 回        |        17 回        | 必須項目の手前で改行と空白がループ                         |
+| B    | `disable_any_whitespace: true` を追加        |       17 回       |        3 回         | 空白ループは減るが、文字列内で別の繰り返しや値の崩れが発生 |
+| C    | システムプロンプトにもスキーマと出力順を明記 |       20 回       |        0 回         | すべて最後まで生成                                         |
 
 `disable_any_whitespace` は空白の繰り返しを抑えるのに有効ですが、モデルが「次にどの項目を書くべきか」を把握していない状態自体は変わりません。
 
@@ -695,4 +708,4 @@ vLLM でホストしたモデルで構造化出力を使うときは、**`respon
 
 例えば、Cohere 向けの [vLLM の PR #62723](https://github.com/vllm-project/vllm/pull/62723) では、`/cohere/v2/chat` で受け取った `response_format` を、プロンプトを組み立てる処理に渡す変更が提案されています。出力が JSON に制約されているにもかかわらず、モデルが読むプロンプトは通常のリクエストと変わらないという問題を解消する狙いがあります。また、DeepSeek V4 / V4.1 向けの [vLLM の PR #67820](https://github.com/vllm-project/vllm/pull/67820) でも、モデルに同梱されている参照実装に合わせ、`response_format` の内容をシステムメッセージに含める変更が提案されています。
 
-将来的にはモデルやレンダラー側で吸収される可能性はありますが、現状では汎用的に期待できる動作ではないため、クライアント側でプロンプトにスキーマを明記しておくのが確実です。
+将来的にはモデルやレンダラー側で吸収される可能性はありますが、現状では汎用的に期待できる動作ではないため、クライアント側でプロンプトにスキーマを明記しておくのが良さそうです。
