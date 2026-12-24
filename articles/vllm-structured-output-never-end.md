@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 class Greeting(BaseModel):
     message: str
-    note: str | None = None
+    note: str | None
 
 root_agent = Agent(
     name="greeting_agent",
@@ -581,7 +581,7 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 
 冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK の `LiteLlm` を使って、手元の vLLM に接続します。
 
-`Greeting` では `note: str | None = None` と書いているので、Pydantic では `note` を省略できます。一方、今回の環境では ADK が OpenAI 互換 API 向けに変換したスキーマの `required` に `note` も含まれます。
+`note` にはデフォルト値を設定していないので、Pydantic が生成するスキーマでも `required` に含まれます。
 
 ### `instruction` に直接書く
 
@@ -597,28 +597,23 @@ from pydantic import BaseModel
 
 class Greeting(BaseModel):
     message: str
-    note: str | None = None
+    note: str | None
 
-
-schema = Greeting.model_json_schema()
-schema["required"] = list(schema["properties"])
-schema["additionalProperties"] = False
 
 model = LiteLlm(
     model="openai/gemma-4-e4b",
     api_base="http://127.0.0.1:18297/v1",
     api_key="local",
 )
-instruction = "message に挨拶を書いてください。補足がなければ note は null にしてください。"
 
 root_agent = Agent(
     name="greeting_agent",
     model=model,
     instruction=(
-        instruction
-        + "\n\n次の JSON Schema に従い、properties の順にすべての項目を含む "
+        "message に挨拶を書いてください。補足がなければ note は null にしてください。\n\n"
+        "次の JSON Schema に従い、properties の順にすべての項目を含む "
         "JSON オブジェクトを 1 つだけ返してください。\n"
-        + json.dumps(schema, ensure_ascii=False)
+        + json.dumps(Greeting.model_json_schema(), ensure_ascii=False)
     ),
     output_schema=Greeting,
 )
@@ -626,45 +621,31 @@ root_agent = Agent(
 
 ### `before_model_callback` で追加する
 
-複数のエージェントで同じ処理を使いたい場合は、[ADK の `before_model_callback`](https://adk.dev/callbacks/types-of-callbacks/) でモデルを呼び出す直前にスキーマを追加できます。先ほどの `model`、`instruction`、`Greeting` を使い、`root_agent` の定義を次のように置き換えます。この例では、ADK が LiteLLM に渡す形式に変換したスキーマを使います。
+複数のエージェントで同じ処理を使いたい場合は、[ADK の `before_model_callback`](https://adk.dev/callbacks/types-of-callbacks/) でモデルを呼び出す直前にスキーマを追加できます。先ほどの `model` と `Greeting` を使い、`root_agent` の定義を次のように置き換えます。`output_schema` に指定したクラスは `llm_request.config.response_schema` から取得できるので、ここででスキーマに変換します。
 
 ```python
-from google.adk.models.lite_llm import _to_litellm_response_format
-
-
-def schema_instruction(schema, model_name):
-    response_format = _to_litellm_response_format(schema, model_name)
-    json_schema = response_format["json_schema"]["schema"]
-    return (
-        "次の JSON Schema に従い、properties の順にすべての項目を含む "
-        "JSON オブジェクトを 1 つだけ返してください。\n"
-        + json.dumps(json_schema, ensure_ascii=False)
-    )
-
-
 def add_schema_instruction(callback_context, llm_request):
-    config = llm_request.config
-    if not config or config.response_schema is None:
-        return
-    if llm_request.model != model.model:
+    schema = llm_request.config.response_schema
+    if schema is None:
         return
 
     llm_request.append_instructions([
-        schema_instruction(config.response_schema, llm_request.model)
+        "次の JSON Schema に従い、properties の順にすべての項目を含む "
+        "JSON オブジェクトを 1 つだけ返してください。\n"
+        + json.dumps(schema.model_json_schema(), ensure_ascii=False)
     ])
+
 
 root_agent = Agent(
     name="greeting_agent",
     model=model,
-    instruction=instruction,
+    instruction="message に挨拶を書いてください。補足がなければ note は null にしてください。",
     output_schema=Greeting,
     before_model_callback=add_schema_instruction,
 )
 ```
 
 どちらも `output_schema` はそのまま指定します。これで、`response_format` による制約を維持しながら、モデルにも必須項目と出力順を伝えられます。
-
-なお、コールバックの例で使った `_to_litellm_response_format` は `google-adk==2.15.1` の非公開関数です。ADK のバージョンを上げるときは、引数や戻り値の形式が変わっていないか確認してください。
 
 # まとめ
 
