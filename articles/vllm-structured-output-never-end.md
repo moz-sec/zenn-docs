@@ -8,12 +8,17 @@ published: true
 
 # ADK で `output_schema` を指定するとレスポンスが返らない
 
-Google の [Agent Development Kit（ADK）](https://adk.dev/) でAIエージェントを開発していたときのことです。
+Google の [Agent Development Kit（ADK）](https://adk.dev/) で AI エージェントを開発していたときのことです。
 Gemini を使っていたときは問題なく JSON が返ってきたのに、Agent Platform にデプロイした vLLM コンテナでホストしているモデルに切り替えると、同じ入力を送ってもなかなか応答が返ってこず、フロントエンドでエラーになることがありました。
 プロンプトと `output_schema` は、Gemini を使っていたときから変えていません。
 
-ADK では、Pydantic のクラスでデータ型を定義して `Agent()` の `output_schema` に渡すと、構造化出力を使えます。
-[ADK のサンプルコード](https://github.com/google/adk-python#quick-start)をもとに、`Greeting` の型を指定して、構造化出力した例が以下になります。
+そこで、vLLM に直接リクエストを送って、何が起きているのかを調べてみました。
+
+# 構造化出力（Structured Outputs）
+
+あらかじめ指定した形式に沿って回答を生成する機能を **構造化出力（Structured Outputs）** と呼びます。2024 年 8 月に [OpenAI が Structured Outputs を導入](https://openai.com/ja-JP/index/introducing-structured-outputs-in-the-api/)し、その後ほかの LLM の API や vLLM などの推論サーバーも対応しました。
+
+ADK では、Pydantic のクラスで回答の形式を定義し、`Agent()` の `output_schema` に渡します。[ADK のサンプルコード](https://github.com/google/adk-python#quick-start)をもとに、挨拶の本文と補足を返す `Greeting` を定義してみます。
 
 ```python
 from google.adk import Agent
@@ -30,12 +35,6 @@ root_agent = Agent(
     output_schema=Greeting,
 )
 ```
-
-そこで、vLLM に直接リクエストを送って、何が起きているのかを調べてみました。
-
-# 構造化出力（Structured Outputs）
-
-冒頭の `output_schema` は、エージェントがどんな形で回答を返すかを指定するための引数です。このようなあらかじめ指定した形式に沿って回答を生成する機能を **構造化出力（Structured Outputs）** と呼びます。2024 年 8 月に [OpenAI が Structured Outputs を導入](https://openai.com/ja-JP/index/introducing-structured-outputs-in-the-api/)し、その後ほかの LLM の API や vLLM などの推論サーバーも対応しました。
 
 JSON Schema は、JSON の構造や値が満たすべき条件を記述するための仕様です。オブジェクトにどんな項目があり、それぞれにどんな値を入れられるかを `properties` で定義し、省略できない項目の名前を `required` に並べます。
 
@@ -67,7 +66,7 @@ vLLM の OpenAI 互換 API では、`response_format` の `type` に `json_schem
 
 # curl で問題を再現する
 
-冒頭の挨拶の例を ADK を使わずに curl で試したところ、すべて正常にレスポンスが返ってきて、問題を再現できませんでした。そこで、構造化出力を少し複雑にして、同じ症状を再現できた図書館の蔵書検索を例に見ていきます。
+先ほどの挨拶の例を ADK を使わずに curl で試したところ、すべて正常にレスポンスが返ってきて、問題を再現できませんでした。そこで、構造化出力を少し複雑にして、同じ症状を再現できた図書館の蔵書検索を例に見ていきます。
 
 ## 検証環境
 
@@ -581,7 +580,7 @@ jq -r '.choices[0].finish_reason' C-*.json | sort | uniq -c
 
 ## ADK でスキーマをプロンプトに含めるには
 
-冒頭の `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK 2.15.1 で LiteLlm 1.109.5 を使って、手元の vLLM に接続します。
+構造化出力の説明で使った `Greeting` に戻って、条件 C と同じようにスキーマを指示文に追加してみます。ここでは ADK 2.15.1 で LiteLlm 1.109.5 を使って、手元の vLLM に接続します。
 
 :::message
 この方法は、vLLM のようにスキーマがプロンプトに自動で追加されない接続先で使ってください。Gemini では、スキーマをプロンプトに重ねて書くと出力の品質が下がる可能性があります（[後述](#gemini-と-vllm-でのスキーマの扱いの違い)）。
